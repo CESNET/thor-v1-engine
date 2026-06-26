@@ -1,0 +1,10 @@
+{
+  "nodes": {
+    "zone_collector": {
+      "outputs": {
+        "domain": "nevim",
+        "zone_result": "Zone data gathered"
+      }
+    }
+  }
+}

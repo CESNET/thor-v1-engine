@@ -1,0 +1,21 @@
+{
+  "nodes": {
+    "zone_collector": {
+      "outputs": {
+        "domain": "nevim",
+        "zone_result": "Zone data gathered"
+      }
+    },
+    "rdap_dn_collector": {
+      "outputs": {
+        "rdap_domain_result": "whatever"
+      }
+    },
+    "dns_collector": {
+      "outputs": {
+        "dns_result": "cool_dns_data",
+        "resolved_ips": ["1.1.1.1", "8.8.8.8"]
+      }
+    }
+  }
+}

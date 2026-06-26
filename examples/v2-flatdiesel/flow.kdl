@@ -1,0 +1,70 @@
+step "lexical analysis" {
+    run lex_classifier
+    run blocklist_filter
+}
+
+gate "lex short circuit" case="malicious" {
+    any {
+        eval lex_score gte=0.9
+        eval blocklist_hit
+    }
+}
+
+gate "lex short circuit" case="benign" {
+    all {
+        eval lex_score lte=0.2
+        not { eval blocklist_hit }
+    }
+}
+
+//
+
+step "dns tls collection" {
+    run zone_collector
+    run dns_collector
+    run tls_collector
+    run rdap_collector
+    scatter (key)dns_records.a_records {
+        run ip_collector
+        run rdns_collector
+        run geo_collector
+    }
+}
+
+step "network classification" {
+    run dns_extractor
+    run dns_clf
+    run ip_clf
+    run geo_clf
+    run tls_clf
+    run rdap_clf
+}
+
+gate "network short circuit" case="malicious" {
+    any network_clf_results {
+        eval .confidence gte=0.85
+        eval .label eq="malicious"
+    }
+}
+
+//
+
+step "dom visual" {
+    run html_dom_collector
+    run screenshot_collector
+    run dom_clf
+    run visual_clf
+}
+
+gate "dom visual short circuit" case="malicious" {
+    any {
+        eval dom_clf.label eq="malicious"
+        eval visual_clf.label eq="malicious"
+    }
+}
+
+//
+
+step "final case" {
+    run ensemble_clf
+}
