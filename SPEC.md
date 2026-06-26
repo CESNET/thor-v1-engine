@@ -66,7 +66,7 @@ normative.
                    skipped. A scatter node settles when all its instances
                    settle.
 
-  **skip**         Terminal state indicating a node\'s required facts
+  **skip**         Terminal state indicating a node's required facts
                    were determined unavailable (not merely absent).
                    Propagates automatically to dependent nodes.
 
@@ -258,6 +258,59 @@ The correctness of the catalog is vital to ensure validity of the configured flo
 since the compiled nodes' dependencies (and by extension their execution order) 
 are computed from the declared contracts. This model largely eliminates a whole
 class of bugs that could occur at runtime and also reduces the KFC complexity.
+
+
+## Compilation
+
+Compilation transforms a valid KFC and a service catalog into a
+flat directed acyclic graph (DAG) of nodes. The compiler performs a
+single top-to-bottom walk of the step list, carrying three context
+variables.
+
+### Compiler context
+
+  -------------------- ------------------------------------------------------
+  **prev_gate_pass**   The pass identifier of the most recently
+                       compiled gate. Initially null. Every task node
+                       implicitly waits for this fact before it may be
+                       dispatched.
+
+  **tier_siblings**    Accumulator of node identifiers compiled within the
+                       current tier. Reset when a gate is compiled. The gate
+                       waits for all siblings to settle.
+
+  **key_scope**        The fact key path of the enclosing scatter block, or
+                       null if not inside a scatter. Inherited by all task
+                       nodes compiled within the block.
+  -------------------- ------------------------------------------------------
+
+### Compilation rules per construct
+
+**run service_id**
+
+Emit a task node with:
+- `wait_for_facts`: `...service.requires-facts`, `prev_gate_pass` (if non-null)
+- `scope`: `key_scope` (if non-null)
+- `produces`: `...service.provides-facts`
+
+Append node id to `tier_siblings`.
+
+**scatter collection.path { ... }**
+
+Set `key_scope` = collection.path. Recurse into children using updated
+context. Wrap emitted children in a scatter node. Reset `key_scope`.
+Append scatter node id to `tier_siblings`.
+
+**gate name { ... }**
+
+Emit a gate node with:
+- `wait_for_facts`: all `settled.id` of `tier_siblings` (current accumulator)
+- `condition`: compiled from the gate's condition block
+- `on_pass`: write `gate-pass:{name}` fact
+- `on_halt`: write `state:halted` and `verdict:{verdict}` facts
+
+Set `prev_gate_pass` = `gate-pass:{name}`. Reset `tier_siblings`.
+
 
 ## Examples
 
