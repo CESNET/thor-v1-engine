@@ -1,0 +1,39 @@
+<svg width="1360" height="460" viewBox="0 0 680 230" xmlns="http://www.w3.org/2000/svg">
+<defs>
+<marker id="ag" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M1.5 1.5 L9.2 5 L1.5 8.5 Z" fill="#8A877F"/></marker>
+<marker id="ae" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M1.5 1.5 L9.2 5 L1.5 8.5 Z" fill="#C2532B"/></marker>
+<marker id="ar" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M1.5 1.5 L9.2 5 L1.5 8.5 Z" fill="#D64444"/></marker>
+<marker id="ao" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M1.5 1.5 L9.2 5 L1.5 8.5 Z" fill="#159873"/></marker>
+</defs>
+<line x1="40" y1="60" x2="54" y2="60" stroke="#8A877F" stroke-width="1.5" marker-end="url(#ag)"/>
+<rect x="60" y="40" width="80" height="40" rx="10" fill="#3B338A" stroke="#7A6EE0" stroke-width="1"/>
+<text x="100" y="64" text-anchor="middle" font-family="'Segoe UI','Helvetica Neue',Arial,sans-serif" font-size="12" fill="#DAD6F8">prefilter</text>
+<line x1="140" y1="60" x2="153" y2="60" stroke="#C2532B" stroke-width="1.5" marker-end="url(#ae)"/>
+<line x1="100" y1="80" x2="100" y2="102" stroke="#159873" stroke-width="1.2" marker-end="url(#ao)"/>
+<rect x="156" y="40" width="80" height="40" rx="10" fill="#3B338A" stroke="#7A6EE0" stroke-width="1"/>
+<text x="196" y="64" text-anchor="middle" font-family="'Segoe UI','Helvetica Neue',Arial,sans-serif" font-size="12" fill="#DAD6F8">lexical</text>
+<line x1="236" y1="60" x2="249" y2="60" stroke="#C2532B" stroke-width="1.5" marker-end="url(#ae)"/>
+<line x1="196" y1="80" x2="196" y2="102" stroke="#159873" stroke-width="1.2" marker-end="url(#ao)"/>
+<rect x="252" y="40" width="80" height="40" rx="10" fill="#3B338A" stroke="#7A6EE0" stroke-width="1"/>
+<text x="292" y="64" text-anchor="middle" font-family="'Segoe UI','Helvetica Neue',Arial,sans-serif" font-size="12" fill="#DAD6F8">DNS, geo</text>
+<line x1="332" y1="60" x2="345" y2="60" stroke="#C2532B" stroke-width="1.5" marker-end="url(#ae)"/>
+<line x1="292" y1="80" x2="292" y2="102" stroke="#159873" stroke-width="1.2" marker-end="url(#ao)"/>
+<rect x="348" y="40" width="80" height="40" rx="10" fill="#3B338A" stroke="#7A6EE0" stroke-width="1"/>
+<text x="388" y="64" text-anchor="middle" font-family="'Segoe UI','Helvetica Neue',Arial,sans-serif" font-size="12" fill="#DAD6F8">TLS, RDAP</text>
+<line x1="428" y1="60" x2="441" y2="60" stroke="#C2532B" stroke-width="1.5" marker-end="url(#ae)"/>
+<line x1="388" y1="80" x2="388" y2="102" stroke="#159873" stroke-width="1.2" marker-end="url(#ao)"/>
+<rect x="444" y="40" width="80" height="40" rx="10" fill="#3B338A" stroke="#7A6EE0" stroke-width="1"/>
+<text x="484" y="64" text-anchor="middle" font-family="'Segoe UI','Helvetica Neue',Arial,sans-serif" font-size="12" fill="#DAD6F8">HTML, DOM</text>
+<line x1="524" y1="60" x2="537" y2="60" stroke="#C2532B" stroke-width="1.5" marker-end="url(#ae)"/>
+<line x1="484" y1="80" x2="484" y2="102" stroke="#159873" stroke-width="1.2" marker-end="url(#ao)"/>
+<rect x="540" y="40" width="80" height="40" rx="10" fill="#3B338A" stroke="#7A6EE0" stroke-width="1"/>
+<text x="580" y="64" text-anchor="middle" font-family="'Segoe UI','Helvetica Neue',Arial,sans-serif" font-size="12" fill="#DAD6F8">AI agent</text>
+<line x1="580" y1="80" x2="580" y2="102" stroke="#159873" stroke-width="1.2" marker-end="url(#ao)"/>
+<line x1="620" y1="60" x2="634" y2="60" stroke="#D64444" stroke-width="1.5" marker-end="url(#ar)"/>
+<text x="634" y="96" text-anchor="end" font-family="'Segoe UI','Helvetica Neue',Arial,sans-serif" font-size="12" fill="#D64444">not OK</text>
+<text x="320" y="126" text-anchor="middle" font-family="'Segoe UI','Helvetica Neue',Arial,sans-serif" font-size="12" fill="#159873">OK · early verdict, domain exits</text>
+<text x="60" y="149" font-family="'Segoe UI','Helvetica Neue',Arial,sans-serif" font-size="12" fill="#6E6B66">domain volume</text>
+<polygon points="60,154 620,163 60,172" fill="#378ADD" opacity="0.5"/>
+<text x="60" y="187" font-family="'Segoe UI','Helvetica Neue',Arial,sans-serif" font-size="12" fill="#6E6B66">cost per domain</text>
+<polygon points="60,198 620,189 620,207" fill="#D64444" opacity="0.5"/>
+</svg>
