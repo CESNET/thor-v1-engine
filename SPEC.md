@@ -21,20 +21,30 @@ gates, or pipeline structure at runtime.
 
 ## System overview
 
-![THOR combined overview: at design time, a KFC config and the service catalog pass through the validator and compiler, producing the compiled flow (flow.json); at runtime, the engine consumes events from Kafka, exchanges work with services, writes the fact store, and records a verdict.](assets/thor_combined_overview.png)
+<img src="assets/thor_combined_overview.png" alt="THOR combined overview: a KFC config and the service catalog pass through the validator and compiler, producing the compiled flow (flow.json); the engine consumes events from Kafka, exchanges work with services, writes the fact store, and records a verdict." width="80%">
 
-The system splits into two phases. At **design time**, a KFC flow
-configuration and the service catalog are validated and compiled into a
-flat DAG artifact (see [Compiled artifact](#compiled-artifact)). At
-**runtime**, the engine executes that artifact for many domains
-concurrently: enlist requests and service results arrive as Kafka
-messages, the engine writes facts to the fact store, dispatches ready
-nodes to services over Kafka, and eventually records a verdict.
+The figure's two bands are the two halves of the system, and the split
+is structural, not temporal. The upper band — KFC editing, validation,
+and compilation into a flat DAG artifact (see
+[Compiled artifact](#compiled-artifact)) — is the **authoring
+toolchain**: a mechanism outside the execution engine and the
+operator-facing part of the system. The lower band is the **engine**: a
+continuously running program that only ever consumes compiled artifacts.
+Enlist requests and service results arrive as Kafka messages, the engine
+writes facts to the fact store, dispatches ready nodes to services over
+Kafka, and eventually records a verdict.
+
+There is no "design time" the engine would know or care about. An
+operator can author, validate, and deploy a new KFC revision at any
+moment while the engine runs; the deployed artifact simply becomes the
+version that newly enlisted domains are pinned to, while in-flight
+domains finish on the version they started with (see
+[Version pinning](#version-pinning)).
 
 The second figure shows the intent of the V1 flow itself — the steps a
 domain moves through:
 
-![V1 staged pipeline: six steps from prefilter to AI agent chained left to right; each has a green OK exit where a domain leaves with an early verdict, orange arrows escalate suspicious domains to the next, more expensive step; below, a blue wedge shows domain volume shrinking while a red wedge shows cost per domain growing.](assets/v1_staged_pipeline_standalone.png)
+<img src="assets/v1_staged_pipeline_standalone.png" alt="V1 staged pipeline: six steps from prefilter to AI agent chained left to right; each has a green OK exit where a domain leaves with an early verdict, orange arrows escalate suspicious domains to the next, more expensive step; below, a blue wedge shows domain volume shrinking while a red wedge shows cost per domain growing." width="80%">
 
 Steps are ordered from cheap to expensive (prefilter, lexical, DNS/geo,
 TLS/RDAP, HTML/DOM, AI agent), with gates between them letting most
@@ -87,10 +97,6 @@ normative.
   **step**         An authoring construct grouping related run and
                    scatter directives. Has no runtime representation,
                    and dissolves during compilation.
-
-  **tier**         Legacy synonym for **step**, used in earlier drafts
-                   and the multi-tier collection proposal. This document
-                   uses *step* exclusively.
 
   **settle**       A node reaching a terminal state: done, failed, or
                    skipped. A scatter node settles when all its instances
@@ -538,7 +544,7 @@ That's all. For our flow this might look like this:
 
 The same sequence as a diagram:
 
-![Example 1 as a sequence diagram with three lifelines — Kafka, Engine, Fact store: an enlist message arrives, the engine writes base facts, dispatches both classifiers, consumes their results one by one writing the lex scores, evaluates the gate once both settled, writes the gate result and verdict, then serves other domains.](assets/example1_runtime_sequence.png)
+<img src="assets/example1_runtime_sequence.png" alt="Example 1 as a sequence diagram with three lifelines — Kafka, Engine, Fact store: an enlist message arrives, the engine writes base facts, dispatches both classifiers, consumes their results one by one writing the lex scores, evaluates the gate once both settled, writes the gate result and verdict, then serves other domains." width="70%">
 
 Note that regardless of the gate node's outcome, in this example, the flow for a domain ends
 here, since we did not define any subsequent steps. The gates are more useful when the flow
