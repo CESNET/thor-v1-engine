@@ -538,7 +538,7 @@ That's all. For our flow this might look like this:
 
 The same sequence as a diagram:
 
-![Example 1 as a sequence diagram with three lifelines — Kafka, Engine, Fact store: an enlist message arrives, the engine writes base facts, dispatches both classifiers, consumes their results one by one writing the lex scores, evaluates the gate once both settled, writes the gate result and verdict, then serves other domains.](assets/example1_runtime_sequence_v2.png)
+![Example 1 as a sequence diagram with three lifelines — Kafka, Engine, Fact store: an enlist message arrives, the engine writes base facts, dispatches both classifiers, consumes their results one by one writing the lex scores, evaluates the gate once both settled, writes the gate result and verdict, then serves other domains.](assets/example1_runtime_sequence.png)
 
 Note that regardless of the gate node's outcome, in this example, the flow for a domain ends
 here, since we did not define any subsequent steps. The gates are more useful when the flow
