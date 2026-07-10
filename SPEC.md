@@ -15,8 +15,32 @@ representation is compiled into a flat graph of isolated nodes, each
 activating solely on the presence of required facts in the store and
 the settlement status of other nodes. The execution engine is therefore
 a stateless event loop: it reacts to fact-arrival events, checks node 
-preconditions, and dispatches eligible work with no knowledge of tiers,
+preconditions, and dispatches eligible work with no knowledge of steps,
 gates, or pipeline structure at runtime.
+
+
+## System overview
+
+![THOR combined overview: at design time, a KFC config and the service catalog pass through the validator and compiler, producing the compiled flow (flow.json); at runtime, the engine consumes events from Kafka, exchanges work with services, writes the fact store, and records a verdict.](assets/thor_combined_overview.svg)
+
+The system splits into two phases. At **design time**, a KFC flow
+configuration and the service catalog are validated and compiled into a
+flat DAG artifact (see [Compiled artifact](#compiled-artifact)). At
+**runtime**, the engine executes that artifact for many domains
+concurrently: enlist requests and service results arrive as Kafka
+messages, the engine writes facts to the fact store, dispatches ready
+nodes to services over Kafka, and eventually records a verdict.
+
+The second figure shows the intent of the V1 flow itself — the steps a
+domain moves through:
+
+![V1 staged pipeline: six steps from prefilter to AI agent chained left to right; each has a green OK exit where a domain leaves with an early verdict, orange arrows escalate suspicious domains to the next, more expensive step; below, a blue wedge shows domain volume shrinking while a red wedge shows cost per domain growing.](assets/v1_staged_pipeline_standalone.svg)
+
+Steps are ordered from cheap to expensive (prefilter, lexical, DNS/geo,
+TLS/RDAP, HTML/DOM, AI agent), with gates between them letting most
+domains exit early on a verdict. Domain volume shrinks along the
+pipeline while per-domain cost grows, so only a small residue ever
+reaches the most expensive steps.
 
 
 ## Terminology
@@ -32,8 +56,10 @@ normative.
   **fact**         A named, typed datum produced by a service and stored
                    in the fact store. Facts are immutable once written.
 
-  **collection**   A fact that holds a list of values, each of which is
-                   a separate fact. Collections hold homogeneous values.
+  **collection**   A fact whose value is an ordered list of homogeneous
+                   values. The elements are values within one fact, not
+                   facts of their own. A collection is written to the
+                   store atomically as a whole (see Fact store).
 
   **fact store**   A per-domain key-value store mapping fact names (and
                    optional scope keys) to typed values. The
@@ -58,9 +84,13 @@ normative.
                    the fact store, and emits either a pass-event or a
                    halt-event.
 
-  **tier**         An authoring construct grouping related run and
+  **step**         An authoring construct grouping related run and
                    scatter directives. Has no runtime representation,
                    and dissolves during compilation.
+
+  **tier**         Legacy synonym for **step**, used in earlier drafts
+                   and the multi-tier collection proposal. This document
+                   uses *step* exclusively.
 
   **settle**       A node reaching a terminal state: done, failed, or
                    skipped. A scatter node settles when all its instances
@@ -79,12 +109,44 @@ normative.
 ## Fact store
 
 The fact store is a Redis-compatible key-value store used to store facts about each domain.
-Any updates to this store are also triggers for the flow engine to re-evaluate the domain's
-state and determine the next set of actions to take.
+The store is strictly passive: it never emits events, and nothing in the system reacts
+to store updates directly. All triggers in the system are Kafka messages — an enlist
+request or a service result arriving on a topic. The engine is the sole writer of the
+store: it consumes a message, writes the resulting facts, and re-evaluates the domain's
+node preconditions as part of handling that same message. Store-generated notifications
+(such as Redis keyspace notifications) must not be used as an eventing mechanism: they
+are fire-and-forget, and a single lost notification would leave a domain frozen forever.
+
+Facts are immutable once written. A collection is written atomically as a complete
+whole — it is either absent from the store or fully present, never partial. This
+follows from immutability, but it must be stated explicitly because scatter depends
+on it: a scatter node can only trigger on a complete collection, as it has no way
+of knowing when a partially written collection would be "done".
 
 The complete potential fact space for one domain COULD be typed ahead of time, as we know
 which services are available and what their output schema is, thanks to the service catalog.
 It is to be decided if such a strict typing is necessary or if a more flexible schema can be used.
+
+### Base facts
+
+Base facts are written by the engine at enlist time, before any node is
+evaluated, and are therefore always available to every flow. KFC configs
+and service contracts may reference them without declaring a producer.
+
+  ------------------ ----------------------------------------------------
+  **dn**             The domain name being processed.
+
+  **origin**         Where the enlist request came from (feed name, API
+                     caller, manual submission).
+
+  **args**           Free-form key-value arguments supplied with the
+                     enlist request. An empty map when none were given.
+
+  **enlisted_at**    UTC timestamp of the enlistment.
+
+  **flow_version**   The compiled flow version this domain is pinned to
+                     (see [Version pinning](#version-pinning)).
+  ------------------ ----------------------------------------------------
 
 
 ## Flow Configuration Syntax
@@ -92,7 +154,7 @@ It is to be decided if such a strict typing is necessary or if a more flexible s
 The KDL Flow Configuration (KFC) is a human-readable domain-specific 
 KDL-based configuration language for defining flow behavior. It reads
 linearly top-down and helps to visualize the flow's structure and behavior
-as a tiered pipeline, even though at runtime the flow is represented as a DAG.
+as a pipeline of steps, even though at runtime the flow is represented as a DAG.
 
 KDL nodes can have arguments (text content in XML) and named properties (XML attributes), 
 and they can also have child nodes (XML child elements). For the purposes of KFC,
@@ -106,13 +168,11 @@ KFC top level only allows blocks, and top-level blocks always use:
   - Any number of named properties to configure the block's behavior, depending on the block type
 
 All KDL type annotations (prefix parens) are optional in KFC as its nodes are tightly specified.
-KFC ignores unrecognized identifiers (block and statement names) as well as any unrecognized properties.
+Unrecognized identifiers (block and statement names) and unrecognized properties are
+compile-time errors. A typo in a block or statement name must fail validation loudly —
+silently dropping a piece of the flow is never acceptable.
 
 Comments are allowed by virtue of the KDL spec. Use double-slash `//` to comment.
-
-As KDL can map cleanly to XML, this configuration language can be easily converted
-to it for use with other tools. When converted to XML, a root `<flow>` element 
-shall be added to comply with the XML spec.
 
 ### Types
 
@@ -132,8 +192,7 @@ Blocks may or may not have arguments and properties before opening.
 
 #### Step
 The `step` top-level block represents a single step in the flow, with a freeform string argument
-describing the step's purpose. Step currently takes no properties. A step represents
-a single tier in the multi-tier collection proposal.
+describing the step's purpose. Step currently takes no properties.
 
 Step can collect:
   - `run` statements
@@ -145,7 +204,9 @@ It is itself an implicit logical `all` block (see [Logical Blocks](#logical-bloc
 Its children together build up the gate's logical expression.
 
 Gate takes these properties:
-- `case`: string (optional) - the case this gate is evaluating, used to distinguish halt reasons
+- `case`: string (optional) - the case this gate is evaluating, used to distinguish halt
+  reasons. When the gate halts the flow, the value of `case` is recorded as the domain's
+  verdict; a gate without `case` records the default verdict `halted`.
 
 Gate can collect:
   - nested logical blocks (any, all, not)
@@ -222,13 +283,30 @@ Eval can use the following `operator`s as properties:
 - `lte` - less than or equal to (number)value
 - `gt` - greater than (number)value
 - `gte` - greater than or equal to (number)value
+- `exists` - fact presence in the store equals (bool)value
+- `in` - fact value is a member of the (key)value collection
+
+Aggregating operators (`sum`, `avg`, ...) are deliberately not provided.
+That complexity belongs in a service, whose scalar result the simple
+operators above can then evaluate.
+
+#### Missing facts
+
+A fact referenced by `eval` may be absent from the store — most commonly
+because the service that provides it failed and its node settled as failed
+or skipped. Every operator except `exists` evaluates to **false** when the
+fact is missing: `eval lex_score_1 gt=0.9` is false when `lex_score_1`
+never arrived. A missing fact never satisfies a condition. Use `exists`
+when presence itself is the question.
 
   -----------------------------------------------------------------------
-  **OPEN** Would any other operators be useful for the eval statement?
-  For example: `in`, `sum`, `avg`. Or would the added complexity be better
-  off being handled by a service and its result evaluated by the simple
-  operators currently defined?
-  
+  **WARNING** Combined with `not`, missing-fact semantics can surprise
+  you: `not { eval lex_score_1 gt=0.9 }` evaluates **true** when
+  `lex_score_1` is missing, because the inner eval is false. If a `not`
+  branch must only fire on facts that actually arrived, pair it with an
+  explicit `eval lex_score_1 exists=#true` inside an enclosing `all`
+  block.
+
   -----------------------------------------------------------------------
 
 ## Services and I/O Contracts
@@ -259,6 +337,13 @@ since the compiled nodes' dependencies (and by extension their execution order)
 are computed from the declared contracts. This model largely eliminates a whole
 class of bugs that could occur at runtime and also reduces the KFC complexity.
 
+The catalog also drives KFC validation: since both are static, the
+validator can run standalone (editor integration, CI lint) and complain
+already while the KFC is being edited — about a `run` referencing a
+service that doesn't exist in the catalog, or a service invoked before
+its `requires-facts` could possibly be available. The same checks run as
+the first phase of compilation, so an invalid flow never compiles.
+
 
 ## Compilation
 
@@ -275,8 +360,8 @@ variables.
                        implicitly waits for this fact before it may be
                        dispatched.
 
-  **tier_siblings**    Accumulator of node identifiers compiled within the
-                       current tier. Reset when a gate is compiled. The gate
+  **step_siblings**    Accumulator of node identifiers compiled within the
+                       current step. Reset when a gate is compiled. The gate
                        waits for all siblings to settle.
 
   **key_scope**        The fact key path of the enclosing scatter block, or
@@ -293,23 +378,102 @@ Emit a task node with:
 - `scope`: `key_scope` (if non-null)
 - `produces`: `...service.provides-facts`
 
-Append node id to `tier_siblings`.
+Append node id to `step_siblings`.
 
 **scatter collection.path { ... }**
 
 Set `key_scope` = collection.path. Recurse into children using updated
 context. Wrap emitted children in a scatter node. Reset `key_scope`.
-Append scatter node id to `tier_siblings`.
+Append scatter node id to `step_siblings`.
 
 **gate name { ... }**
 
 Emit a gate node with:
-- `wait_for_facts`: all `settled.id` of `tier_siblings` (current accumulator)
+- `wait_for_facts`: all `settled.id` of `step_siblings` (current accumulator)
 - `condition`: compiled from the gate's condition block
 - `on_pass`: write `gate-pass:{name}` fact
-- `on_halt`: write `state:halted` and `verdict:{verdict}` facts
+- `on_halt`: write `state:halted` and `verdict:{case}` facts, where `case`
+  is the gate's `case` property; a gate without `case` records the
+  default verdict `halted`
 
-Set `prev_gate_pass` = `gate-pass:{name}`. Reset `tier_siblings`.
+Set `prev_gate_pass` = `gate-pass:{name}`. Reset `step_siblings`.
+
+### Compiled artifact
+
+Compilation produces `flow.json`, a self-contained artifact that is the
+only thing the engine loads at runtime. The engine never reads KFC or the
+service catalog directly; everything it needs is baked into the artifact.
+
+The artifact contains:
+
+- **`version`** — the flow version, computed as a content hash over the
+  canonicalized KFC source and the service catalog:
+  `flow_version = hash(KFC + catalog)`. Any change to either input
+  yields a new version.
+- **`nodes`** — the flat list of compiled nodes. Every node has the same
+  shape regardless of kind:
+
+  ```jsonc
+  {
+    "id": "task:lex_clf_1",           // unique within the flow
+    "kind": "task",                   // task | scatter | gate
+    "wait_for_facts": ["gate-pass:lex"], // facts required before dispatch
+    "wait_for_settled": [],           // node ids that must settle first
+    "scope": null,                    // enclosing scatter's key path, or null
+    "produces": ["lex_score_1"],      // facts this node writes (per catalog)
+    "condition": null,                // compiled boolean tree (gates only)
+    "on_pass": null,                  // fact to write on pass (gates only)
+    "on_halt": null                   // verdict to record on halt (gates only)
+  }
+  ```
+
+- **`triggers`** — a reverse index mapping each fact name to the ids of
+  the nodes waiting on it, computed at compile time. When a fact arrives,
+  the engine looks up exactly the nodes that may have become eligible
+  instead of scanning the whole graph, keeping the event loop
+  O(affected nodes) rather than O(flow size).
+
+#### Version pinning
+
+When a domain is enlisted, the currently deployed `flow_version` is
+written into its base facts and the domain stays pinned to that version
+for its entire lifetime. Deploying a new artifact only affects domains
+enlisted afterwards; in-flight domains finish on the version they started
+with. There is no mid-flight migration, so the engine must be able to
+hold multiple artifact versions until all domains pinned to older
+versions have settled.
+
+
+## Observability
+
+Two rules make a domain's journey reconstructible:
+
+- **Correlation ID.** Every enlist request is assigned a correlation ID,
+  and every Kafka message that follows from it — service dispatches,
+  service results, engine writes — must carry it. Services are required
+  by contract to copy the correlation ID from their input to their
+  output. A single filter on that ID then yields the complete trail of
+  one domain across the engine, all services, and the store.
+- **Verdicts carry their reason.** A verdict is never a bare label. It is
+  recorded together with the id of the gate that emitted it, the gate's
+  `case`, and the `flow_version` it was evaluated under. A verdict that
+  cannot be attributed to a specific gate and case is a bug.
+
+
+## Non-goals (V1)
+
+Explicitly out of scope for V1, to keep the engine small and the
+semantics obvious:
+
+- **Multitenancy.** One deployment, one flow configuration, one tenant.
+- **Dynamic service catalog.** The catalog is fixed at deployment time;
+  changing it means recompiling and redeploying.
+- **Mid-flight flow migration.** Domains finish on the flow version they
+  were enlisted with (see [Version pinning](#version-pinning)).
+- **True branching.** Gates halt or pass; they do not select alternative
+  paths (see the OPEN note under [Gate](#gate)).
+- **Fact mutation, TTLs, retention.** Facts are immutable, and V1 defines
+  no expiry or cleanup policy for settled domains.
 
 
 ## Examples
@@ -353,15 +517,16 @@ Three nodes exist for this flow:
   - A lex_clf_2 dispatcher that requires nothing
   - A gate node that waits for `[lex_clf_1, lex_clf_2]` to settle
 
-As the fact store gets updated, either by a new domain name being enlisted
-or by any domain's facts being updated, the engine will:
+As Kafka messages arrive — a new domain being enlisted, or a service
+result coming back — the engine writes the resulting facts and then:
 1. Look for nodes that have no pending waits or fact requirements
 2. Dispatch any nodes that are ready to run
 
 That's all. For our flow this might look like this:
-1. A domain name gets enlisted into the fact store.
+1. An enlist message arrives and the engine writes the domain's base facts to the store.
 2. Engine finds and dispatches `lex_clf_1` and `lex_clf_2` nodes (no requirements).
-3. `lex_clf_2` completes its thing and then sends a new fact to be stored.
+3. `lex_clf_2` completes its thing and publishes its result to Kafka; the engine
+   consumes it and writes the new fact to the store.
 4. Engine finds no new nodes ready to run for this domain yet, nothing happens.
 5. Milliseconds later, `lex_clf_1` finishes as well and its result is written to the fact store.
 6. Engine finds the gate node and dispatches it, as both its pending waits for
@@ -370,6 +535,10 @@ That's all. For our flow this might look like this:
    and writes its result to the fact store as well. It may also change the domain's evaluation
    state to halt the flow execution.
 8. The engine continues to run, as it has other domains to tend to.
+
+The same sequence as a diagram:
+
+![Example 1 as a sequence diagram with three lifelines — Kafka, Engine, Fact store: an enlist message arrives, the engine writes base facts, dispatches both classifiers, consumes their results one by one writing the lex scores, evaluates the gate once both settled, writes the gate result and verdict, then serves other domains.](assets/example1_runtime_sequence.svg)
 
 Note that regardless of the gate node's outcome, in this example, the flow for a domain ends
 here, since we did not define any subsequent steps. The gates are more useful when the flow
@@ -472,10 +641,18 @@ this approach is not only verbose, but it also cannot be correct. On the other h
 specifically want to evaluate only the first IP address, the key with a numeric index is ideal.
 
 
+## Appendix A: XML conversion
+
+As KDL can map cleanly to XML, this configuration language can be easily
+converted to it for use with other tools. KFC arguments become text
+content, properties become XML attributes, and child nodes become child
+elements. When converted to XML, a root `<flow>` element shall be added
+to comply with the XML spec.
+
+
 ----
 ----
 ----
 TODO:
   - maybe gate insides as grammar
-  - how to compile KFC and how the graph nodes look and work
   - how the engine works as event loop
