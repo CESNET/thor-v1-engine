@@ -21,7 +21,7 @@ gates, or pipeline structure at runtime.
 
 ## System overview
 
-![THOR combined overview: at design time, a KFC config and the service catalog pass through the validator and compiler, producing the compiled flow (flow.json); at runtime, the engine consumes events from Kafka, exchanges work with services, writes the fact store, and records a verdict.](assets/thor_combined_overview.svg)
+![THOR combined overview: at design time, a KFC config and the service catalog pass through the validator and compiler, producing the compiled flow (flow.json); at runtime, the engine consumes events from Kafka, exchanges work with services, writes the fact store, and records a verdict.](assets/thor_combined_overview.png)
 
 The system splits into two phases. At **design time**, a KFC flow
 configuration and the service catalog are validated and compiled into a
@@ -34,7 +34,7 @@ nodes to services over Kafka, and eventually records a verdict.
 The second figure shows the intent of the V1 flow itself — the steps a
 domain moves through:
 
-![V1 staged pipeline: six steps from prefilter to AI agent chained left to right; each has a green OK exit where a domain leaves with an early verdict, orange arrows escalate suspicious domains to the next, more expensive step; below, a blue wedge shows domain volume shrinking while a red wedge shows cost per domain growing.](assets/v1_staged_pipeline_standalone.svg)
+![V1 staged pipeline: six steps from prefilter to AI agent chained left to right; each has a green OK exit where a domain leaves with an early verdict, orange arrows escalate suspicious domains to the next, more expensive step; below, a blue wedge shows domain volume shrinking while a red wedge shows cost per domain growing.](assets/v1_staged_pipeline_standalone.png)
 
 Steps are ordered from cheap to expensive (prefilter, lexical, DNS/geo,
 TLS/RDAP, HTML/DOM, AI agent), with gates between them letting most
@@ -538,7 +538,7 @@ That's all. For our flow this might look like this:
 
 The same sequence as a diagram:
 
-![Example 1 as a sequence diagram with three lifelines — Kafka, Engine, Fact store: an enlist message arrives, the engine writes base facts, dispatches both classifiers, consumes their results one by one writing the lex scores, evaluates the gate once both settled, writes the gate result and verdict, then serves other domains.](assets/example1_runtime_sequence.svg)
+![Example 1 as a sequence diagram with three lifelines — Kafka, Engine, Fact store: an enlist message arrives, the engine writes base facts, dispatches both classifiers, consumes their results one by one writing the lex scores, evaluates the gate once both settled, writes the gate result and verdict, then serves other domains.](assets/example1_runtime_sequence_v2.png)
 
 Note that regardless of the gate node's outcome, in this example, the flow for a domain ends
 here, since we did not define any subsequent steps. The gates are more useful when the flow
