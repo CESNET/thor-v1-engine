@@ -302,7 +302,15 @@ They appear verbatim as top-level keys of the domain document (see
   **args**           Free-form key-value arguments supplied with the
                      enlist request. An empty map when none were given.
                      Key: `args`. Source: `data.args` of the enlist
-                     message.
+                     message. `args` is the only runtime channel for
+                     domain-level parameters: unlike catalogue `arg`s,
+                     which are baked into the compiled flow and are
+                     therefore identical for every domain, `args` travel
+                     with a single domain's enlistment. The engine merges
+                     them into each dispatch's `data.args`, projected
+                     onto the service's declared `arg`s and taking
+                     precedence over flow-baked values (see [Service
+                     boundary](#service-boundary)).
 
   **enlisted_at**    UTC timestamp of the enlistment. Key:
                      `enlisted_at`. Source: `occurred_at` of the enlist
@@ -557,6 +565,10 @@ service "dns_collector" {
   compile-time error. When a `run` omits an `arg` that declares a
   default, the default is sent in the dispatch; an `arg` without a
   default that is omitted from the `run` is absent from the dispatch.
+  The declarations also gate which domain-level args the service
+  receives: the engine projects the domain's enlist `args` onto them,
+  with domain values overriding flow values (see [Service
+  boundary](#service-boundary)).
 - **`const (type?)<name> <value>`** — optional, any number. A named
   constant the service publishes for use by flow gates. `<name>` and
   its optional type annotation are written exactly like `arg`; the
@@ -730,6 +742,18 @@ rule is normative and must not be relaxed: if a service needs more input,
 the flow's `requires-facts` contract (and thus the dispatch snapshot) is
 what grows — never a store read.
 
+**Domain args merge into the dispatch args.** The domain's `args` base
+fact reaches services through the same `data.args` channel as flow args,
+projected onto the service's declared `arg`s: a service receives a
+domain arg only for the `arg` names it declares. Precedence, highest
+first: the domain value (it is domain-specific), the flow `run` value,
+the catalogue default, then absent. A domain arg whose value does not
+match the declared `arg` type is dropped and logged as a contract
+violation, falling through to the flow value or default. Domain args
+are free-form at enlist, so the catalogue cannot validate their keys or
+values ahead of time — the service's `arg` declarations are what make
+them meaningful.
+
 ### Message types
 
 #### 1. Domain enlist
@@ -778,7 +802,10 @@ Produced by the engine; consumed by the named service.
     "node_id": "task:lex_clf_1",    // which compiled node dispatched this
     "service": "lex_clf_1",
     "flow_version": "h4x1",         // pinned version of the dispatching domain
-    "args": { "threshold": 0.9 },   // run-statement properties the service accepts (catalog `arg`s)
+    "args": {                       // merged dispatch args: flow `run` values plus domain args
+      "mx": true,                   // from the domain's enlist args — overrides any flow-baked value
+      "threshold": 0.9              // flow `run` property (catalog `arg`), or the catalog default
+    },
     "facts": {                      // COMPLETE input snapshot of the service's `requires-facts`,
       "dn": "example.com",          // keyed by fact name, read from the store by the engine.
       "lex_score_1": 0.87           // This is the service's ONLY input — see Service boundary.
