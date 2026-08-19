@@ -24,7 +24,7 @@
 <line x1="315" y1="150" x2="315" y2="186" stroke="#8A877F" stroke-width="1.5" marker-end="url(#ag)"/>
 <line x1="385" y1="216" x2="410" y2="216" stroke="#8A877F" stroke-width="1.5" marker-end="url(#ag)"/>
 <rect x="414" y="74" width="216" height="200" rx="12" fill="#1B1B1A" stroke="#454542" stroke-width="1"/>
-<text x="426" y="94" font-family="'Segoe UI','Helvetica Neue',Arial,sans-serif" font-size="12" fill="#D8D6D0">Compiled flow · flow.json v2</text>
+<text x="426" y="94" font-family="'Segoe UI','Helvetica Neue',Arial,sans-serif" font-size="12" fill="#D8D6D0">Compiled flow · flow.json</text>
 <rect x="430" y="106" width="184" height="36" rx="10" fill="#3B338A" stroke="#7A6EE0" stroke-width="1"/><text x="522.0" y="129.0" text-anchor="middle" font-family="'Segoe UI','Helvetica Neue',Arial,sans-serif" font-size="14" font-weight="400" fill="#DAD6F8">lex_clf_1 · task</text>
 <rect x="430" y="150" width="184" height="36" rx="10" fill="#3B338A" stroke="#7A6EE0" stroke-width="1"/><text x="522.0" y="173.0" text-anchor="middle" font-family="'Segoe UI','Helvetica Neue',Arial,sans-serif" font-size="14" font-weight="400" fill="#DAD6F8">lex_clf_2 · task</text>
 <rect x="430" y="222" width="184" height="40" rx="10" fill="#3B338A" stroke="#7A6EE0" stroke-width="1"/><text x="522.0" y="247.0" text-anchor="middle" font-family="'Segoe UI','Helvetica Neue',Arial,sans-serif" font-size="14" font-weight="400" fill="#DAD6F8">gate: score gt 0.9</text>

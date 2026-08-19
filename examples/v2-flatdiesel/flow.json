@@ -1,0 +1,265 @@
+{
+  "schema_version": 1,
+  "version": "h4x1",
+  "nodes": [
+    {
+      "id": "task:lex_classifier",
+      "kind": "task",
+      "wait_for_facts": ["dn"],
+      "wait_for_settled": [],
+      "scope": null,
+      "produces": ["lex_score"],
+      "service": "lex_classifier",
+      "scatter_context": null
+    },
+    {
+      "id": "task:blocklist_filter",
+      "kind": "task",
+      "wait_for_facts": ["dn"],
+      "wait_for_settled": [],
+      "scope": null,
+      "produces": ["blocklist_hit"],
+      "service": "blocklist_filter",
+      "scatter_context": null
+    },
+    {
+      "id": "gate:lex-short-circuit-malicious",
+      "kind": "gate",
+      "wait_for_facts": [],
+      "wait_for_settled": ["task:lex_classifier", "task:blocklist_filter"],
+      "scope": null,
+      "produces": [],
+      "case": "malicious",
+      "condition": {
+        "op": "any",
+        "operands": [
+          { "op": "eval", "key": "lex_score", "gte": 0.9 },
+          { "op": "eval", "key": "blocklist_hit" }
+        ]
+      },
+      "on_pass": "gate-pass:lex-short-circuit-malicious",
+      "on_halt": "malicious"
+    },
+    {
+      "id": "gate:lex-short-circuit-benign",
+      "kind": "gate",
+      "wait_for_facts": [],
+      "wait_for_settled": ["task:lex_classifier", "task:blocklist_filter"],
+      "scope": null,
+      "produces": [],
+      "case": "benign",
+      "condition": {
+        "op": "all",
+        "operands": [
+          { "op": "eval", "key": "lex_score", "lte": 0.2 },
+          { "op": "not", "operand": { "op": "eval", "key": "blocklist_hit" } }
+        ]
+      },
+      "on_pass": "gate-pass:lex-short-circuit-benign",
+      "on_halt": "benign"
+    },
+    {
+      "id": "task:zone_collector",
+      "kind": "task",
+      "wait_for_facts": ["dn", "gate-pass:lex-short-circuit-malicious", "gate-pass:lex-short-circuit-benign"],
+      "wait_for_settled": [],
+      "scope": "zone_records",
+      "produces": ["zone_records"],
+      "service": "zone_collector",
+      "scatter_context": null
+    },
+    {
+      "id": "task:dns_collector",
+      "kind": "task",
+      "wait_for_facts": ["dn", "gate-pass:lex-short-circuit-malicious", "gate-pass:lex-short-circuit-benign"],
+      "wait_for_settled": [],
+      "scope": "dns_records",
+      "produces": ["dns_records"],
+      "service": "dns_collector",
+      "scatter_context": null
+    },
+    {
+      "id": "task:tls_collector",
+      "kind": "task",
+      "wait_for_facts": ["dn", "gate-pass:lex-short-circuit-malicious", "gate-pass:lex-short-circuit-benign"],
+      "wait_for_settled": [],
+      "scope": "tls_records",
+      "produces": ["tls_records"],
+      "service": "tls_collector",
+      "scatter_context": null
+    },
+    {
+      "id": "task:rdap_collector",
+      "kind": "task",
+      "wait_for_facts": ["dn", "gate-pass:lex-short-circuit-malicious", "gate-pass:lex-short-circuit-benign"],
+      "wait_for_settled": [],
+      "scope": "rdap_records",
+      "produces": ["rdap_records"],
+      "service": "rdap_collector",
+      "scatter_context": null
+    },
+    {
+      "id": "scatter:dns_records.a_records",
+      "kind": "scatter",
+      "wait_for_facts": ["dns_records"],
+      "wait_for_settled": [],
+      "scope": null,
+      "produces": [],
+      "scatter_collection": "dns_records.a_records",
+      "children": ["task:ip_collector", "task:rdns_collector", "task:geo_collector"]
+    },
+    {
+      "id": "task:ip_collector",
+      "kind": "task",
+      "wait_for_facts": ["dns_records.a_records", "gate-pass:lex-short-circuit-malicious", "gate-pass:lex-short-circuit-benign"],
+      "wait_for_settled": ["scatter:dns_records.a_records"],
+      "scope": null,
+      "produces": ["ip_data"],
+      "service": "ip_collector",
+      "scatter_context": ["dns_records", "a_records"]
+    },
+    {
+      "id": "task:rdns_collector",
+      "kind": "task",
+      "wait_for_facts": ["dns_records.a_records", "gate-pass:lex-short-circuit-malicious", "gate-pass:lex-short-circuit-benign"],
+      "wait_for_settled": ["scatter:dns_records.a_records"],
+      "scope": null,
+      "produces": ["rdns_data"],
+      "service": "rdns_collector",
+      "scatter_context": ["dns_records", "a_records"]
+    },
+    {
+      "id": "task:geo_collector",
+      "kind": "task",
+      "wait_for_facts": ["dns_records.a_records", "gate-pass:lex-short-circuit-malicious", "gate-pass:lex-short-circuit-benign"],
+      "wait_for_settled": ["scatter:dns_records.a_records"],
+      "scope": null,
+      "produces": ["geo_data"],
+      "service": "geo_collector",
+      "scatter_context": ["dns_records", "a_records"]
+    },
+    {
+      "id": "gate:network-short-circuit",
+      "kind": "gate",
+      "wait_for_facts": [],
+      "wait_for_settled": [
+        "task:zone_collector", "task:dns_collector", "task:tls_collector",
+        "task:rdap_collector", "scatter:dns_records.a_records"
+      ],
+      "scope": null,
+      "produces": [],
+      "case": "malicious",
+      "condition": {
+        "op": "any",
+        "operands": [
+          { "op": "all", "operands": [
+            { "op": "eval", "key": ".confidence", "gte": 0.85 }
+          ] },
+          { "op": "all", "operands": [
+            { "op": "eval", "key": ".label", "eq": "malicious" }
+          ] }
+        ]
+      },
+      "on_pass": "gate-pass:network-short-circuit",
+      "on_halt": "malicious"
+    },
+    {
+      "id": "task:html_dom_collector",
+      "kind": "task",
+      "wait_for_facts": ["dn", "gate-pass:network-short-circuit"],
+      "wait_for_settled": [],
+      "scope": "html_dom",
+      "produces": ["html_dom"],
+      "service": "html_dom_collector",
+      "scatter_context": null
+    },
+    {
+      "id": "task:screenshot_collector",
+      "kind": "task",
+      "wait_for_facts": ["dn", "gate-pass:network-short-circuit"],
+      "wait_for_settled": [],
+      "scope": "screenshot_data",
+      "produces": ["screenshot_data"],
+      "service": "screenshot_collector",
+      "scatter_context": null
+    },
+    {
+      "id": "task:dom_clf",
+      "kind": "task",
+      "wait_for_facts": ["html_dom", "gate-pass:network-short-circuit"],
+      "wait_for_settled": [],
+      "scope": null,
+      "produces": ["dom_label"],
+      "service": "dom_clf",
+      "scatter_context": null
+    },
+    {
+      "id": "task:visual_clf",
+      "kind": "task",
+      "wait_for_facts": ["screenshot_data", "gate-pass:network-short-circuit"],
+      "wait_for_settled": [],
+      "scope": null,
+      "produces": ["visual_label"],
+      "service": "visual_clf",
+      "scatter_context": null
+    },
+    {
+      "id": "gate:dom-visual-short-circuit",
+      "kind": "gate",
+      "wait_for_facts": [],
+      "wait_for_settled": ["task:html_dom_collector", "task:screenshot_collector", "task:dom_clf", "task:visual_clf"],
+      "scope": null,
+      "produces": [],
+      "case": "malicious",
+      "condition": {
+        "op": "any",
+        "operands": [
+          { "op": "eval", "key": "dom_clf.label", "eq": "malicious" },
+          { "op": "eval", "key": "visual_clf.label", "eq": "malicious" }
+        ]
+      },
+      "on_pass": "gate-pass:dom-visual-short-circuit",
+      "on_halt": "malicious"
+    },
+    {
+      "id": "task:ensemble_clf",
+      "kind": "task",
+      "wait_for_facts": ["dns_score", "ip_score", "geo_score", "tls_score", "rdap_score", "gate-pass:dom-visual-short-circuit"],
+      "wait_for_settled": [],
+      "scope": null,
+      "produces": ["final_label", "final_confidence"],
+      "service": "ensemble_clf",
+      "scatter_context": null
+    }
+  ],
+  "triggers": {
+    "dn": [
+      "task:lex_classifier", "task:blocklist_filter", "task:zone_collector",
+      "task:dns_collector", "task:tls_collector", "task:rdap_collector",
+      "task:html_dom_collector", "task:screenshot_collector"
+    ],
+    "gate-pass:lex-short-circuit-malicious": [
+      "task:zone_collector", "task:dns_collector", "task:tls_collector",
+      "task:rdap_collector", "task:ip_collector", "task:rdns_collector",
+      "task:geo_collector"
+    ],
+    "gate-pass:lex-short-circuit-benign": [
+      "task:zone_collector", "task:dns_collector", "task:tls_collector",
+      "task:rdap_collector", "task:ip_collector", "task:rdns_collector",
+      "task:geo_collector"
+    ],
+    "dns_records": ["scatter:dns_records.a_records"],
+    "dns_records.a_records": ["task:ip_collector", "task:rdns_collector", "task:geo_collector"],
+    "gate-pass:network-short-circuit": [
+      "task:html_dom_collector", "task:screenshot_collector", "task:dom_clf", "task:visual_clf"
+    ],
+    "html_dom": ["task:dom_clf"],
+    "screenshot_data": ["task:visual_clf"],
+    "gate-pass:dom-visual-short-circuit": ["task:ensemble_clf"],
+    "dns_score": ["task:ensemble_clf"],
+    "ip_score": ["task:ensemble_clf"],
+    "geo_score": ["task:ensemble_clf"],
+    "tls_score": ["task:ensemble_clf"],
+    "rdap_score": ["task:ensemble_clf"]
+  }
+}

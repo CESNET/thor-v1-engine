@@ -994,35 +994,191 @@ Set `prev_gate_pass` = `gate-pass:{name}`. Reset `step_siblings`.
 Compilation produces `flow.json`, a self-contained artifact that is the
 only thing the engine loads at runtime. The engine never reads KFC or the
 service catalog directly; everything it needs is baked into the artifact.
+The normative machine-readable definition of the format is
+[`flow.schema.json`](flow.schema.json); this section specifies the same
+rules in prose.
 
 The artifact contains:
 
+- **`schema_version`** — the version of the *artifact format itself*,
+  `1` in V1. Bumped when the `flow.json` format changes incompatibly.
+  This is distinct from `version` (below), which identifies the flow
+  *content*: `schema_version` tells an engine which parser to use,
+  `version` tells it which flow revision a domain is pinned to. An
+  engine must reject an artifact whose `schema_version` it does not
+  support — never attempt to reinterpret an unknown format.
 - **`version`** — the flow version, computed as a content hash over the
   canonicalized KFC source and the service catalog:
   `flow_version = hash(KFC + catalog)`. Any change to either input
   yields a new version.
 - **`nodes`** — the flat list of compiled nodes. Every node has the same
-  shape regardless of kind:
+  base shape, with kind-specific fields:
 
   ```jsonc
   {
-    "id": "task:lex_clf_1",           // unique within the flow
+    // common to all kinds
+    "id": "task:lex_clf_1",           // unique within the flow (see Node ids)
     "kind": "task",                   // task | scatter | gate
     "wait_for_facts": ["gate-pass:lex"], // facts required before dispatch
     "wait_for_settled": [],           // node ids that must settle first
-    "scope": null,                    // enclosing scatter's key path, or null
+    "scope": null,                    // fact key path for produces, or null (flat)
     "produces": ["lex_score_1"],      // facts this node writes (per catalog)
-    "condition": null,                // compiled boolean tree (gates only)
-    "on_pass": null,                  // fact to write on pass (gates only)
-    "on_halt": null                   // verdict to record on halt (gates only)
+
+    // task only
+    "service": "lex_clf_1",           // service dispatched by this node
+    "scatter_context": null,          // enclosing scatter's key segments, or null
+
+    // scatter only
+    "scatter_collection": "dns_records.a_records", // collection key iterated
+    "children": ["task:ip_collector"],  // task node ids executed per element
+
+    // gate only
+    "case": "malicious",              // verdict when halted; null → "halted"
+    "condition": { /* tagged-ops tree */ },
+    "on_pass": "gate-pass:lex",       // fact written when the gate passes
+    "on_halt": "malicious"            // verdict recorded when the gate halts
   }
   ```
+
+  The full field-by-field definition:
+
+  ------------------- ------------------------------------------------------
+  **`id`**            String, unique within the flow. Node ids are derived
+                      from the KFC, see [Node ids](#node-ids).
+
+  **`kind`**          `task` | `scatter` | `gate`. Determines which
+                      kind-specific fields are present.
+
+  **`wait_for_facts`** Array of fact keys that must be present in the
+                      store before the node may be dispatched. For a task
+                      node: the service's `requires-facts`, plus the pass
+                      facts of every gate compiled before it
+                      (`prev_gate_pass`). For a gate: empty — a gate waits
+                      on settlement, not facts. For a scatter: the
+                      collection key it iterates.
+
+  **`wait_for_settled`** Array of node ids that must have settled (done,
+                      failed, or skipped) before the node may be
+                      dispatched. A gate waits for all preceding step
+                      siblings; the children of a scatter wait for their
+                      enclosing scatter node to settle.
+
+  **`scope`**         Fact key path under which this node's `produces`
+                      land, or `null` for flat top-level facts. Collectors
+                      declare a scope (`dns`, `rdap`, ...) forming a
+                      per-source namespace; classifiers write flat.
+
+  **`produces`**      Array of fact keys this node writes to the store:
+                      the service's `provides-facts` for a task, the
+                      collection key for a scatter, empty for a gate (a
+                      gate's `on_pass` fact is listed in `triggers`, not
+                      here).
+
+  **`service`**       Task only. The service name this node dispatches.
+
+  **`scatter_context`** Task only. The collection key segments of the
+                      enclosing scatter (`["dns_records", "a_records"]`),
+                      or `null` outside a scatter. The engine dispatches
+                      one instance per collection element; the instance
+                      writes its facts under the element's key path, and
+                      relative keys (`.`) resolve against it.
+
+  **`scatter_collection`** Scatter only. The collection key this scatter
+                      iterates over.
+
+  **`children`**      Scatter only. The task node ids executed once per
+                      element of the scattered collection. The scatter
+                      settles when all instances of all its children have
+                      settled.
+
+  **`case`**          Gate only. The gate's `case` property; when the gate
+                      halts, this value is recorded as the domain's
+                      verdict. `null` records the default verdict
+                      `halted`.
+
+  **`condition`**     Gate only. The compiled boolean condition as a
+                      tagged-ops tree, see
+                      [Conditions](#conditions).
+
+  **`on_pass`**       Gate only. The fact key written when the gate
+                      passes: `gate-pass:{gate id}`. Written to the store
+                      on pass; downstream nodes wait for it via
+                      `wait_for_facts`.
+
+  **`on_halt`**       Gate only. The verdict value recorded when the gate
+                      halts: the gate's `case` value, or the default
+                      verdict `halted` for a gate without `case`.
+  ------------------- ------------------------------------------------------
 
 - **`triggers`** — a reverse index mapping each fact name to the ids of
   the nodes waiting on it, computed at compile time. When a fact arrives,
   the engine looks up exactly the nodes that may have become eligible
   instead of scanning the whole graph, keeping the event loop
   O(affected nodes) rather than O(flow size).
+
+#### Node ids
+
+Node ids are derived from the KFC, deterministically, so a recompile of
+an unchanged flow yields identical ids (required for version pinning and
+for the `settled` map keys of the domain document):
+
+- **task** — `task:{service}`, where `{service}` is the service name of
+  the `run` statement.
+- **scatter** — `scatter:{collection key}`, the dot-path key of the
+  scattered collection.
+- **gate** — `gate:{slug of description}`, where the gate's freeform
+  description argument is converted to a slug: lowercased, non-alphanumeric
+  runs collapsed to `-`.
+
+On collision (two gates with the same description, for example), a
+numeric suffix is appended: `-2`, `-3`, ... The suffix is assigned in
+authoring order. The gate pass fact is `gate-pass:{gate id}` and therefore
+inherits the same uniqueness.
+
+For example, the gates `"lex short circuit malicious"` and
+`"lex short circuit benign"` compile to `gate:lex-short-circuit-malicious`
+and `gate:lex-short-circuit-benign`, and their pass facts to
+`gate-pass:lex-short-circuit-malicious` and
+`gate-pass:lex-short-circuit-benign`.
+
+#### Conditions
+
+A gate's `condition` is a nested, tagged-ops JSON tree. There are four
+node types, discriminated by `op`:
+
+  ---------------- ------------------------------------------------------
+  **`{ "op": "all", "operands": [...] }`**  Logical AND — true when every
+                    operand is true. Optionally over a collection: the
+                    KFC iterator form (`all key { ... }`) compiles the
+                    inner evals with relative keys (see [Example 3](#3-of-using-iterator-blocks-in-gates)).
+
+  **`{ "op": "any", "operands": [...] }`**  Logical OR — true when at
+                    least one operand is true. Iterator form likewise.
+
+  **`{ "op": "not", "operand": {...} }`**   Logical NOT — true when its
+                    single operand is false.
+
+  **`{ "op": "eval", "key": "...", <operator>: <value>, ... }`**
+                    An atomic fact comparison. `key` is the fact key
+                    (relative, e.g. `.rtt.avg`, inside an iterator);
+                    each operator property maps to the KFC `eval`
+                    operator of the same name — `eq`, `ne`, `lt`,
+                    `lte`, `gt`, `gte`, `exists`, `in`. Multiple
+                    operators on one eval are all required (AND).
+  ---------------- ------------------------------------------------------
+
+The gate block itself is an implicit `all`, so a bare
+`gate { eval a; eval b }` compiles to `{ "op": "all", "operands": [eval a, eval b] }`.
+
+Missing-fact semantics carry over unchanged from the KFC: every operator
+except `exists` evaluates to **false** when the referenced fact is
+absent from the store, and a missing fact never satisfies a condition.
+See [Missing facts](#missing-facts).
+
+A complete compiled example, derived from
+[`examples/v2-flatdiesel/flow.kdl`](examples/v2-flatdiesel/flow.kdl) and
+its catalogue, is in
+[`examples/v2-flatdiesel/flow.json`](examples/v2-flatdiesel/flow.json).
 
 #### Version pinning
 
