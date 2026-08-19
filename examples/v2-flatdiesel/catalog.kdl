@@ -1,0 +1,142 @@
+// THOR V1 service catalogue (example).
+// One `service` node per service referenced by flow.kdl.
+// Topics are derived from the service name: thor.dispatch.{service} / thor.result.{service}.
+
+// --- lexical analysis ---
+
+service "lex_classifier" {
+    requires-facts (key)dn
+    provides-facts (number)lex_score
+    const (number)threshold 0.9
+}
+
+service "blocklist_filter" {
+    requires-facts (key)dn
+    provides-facts (bool)blocklist_hit
+}
+
+// --- dns tls collection ---
+
+service "zone_collector" {
+    requires-facts (key)dn
+    provides-facts (collection)zone_records
+    scope (key)zone_records
+}
+
+service "dns_collector" {
+    requires-facts (key)dn
+    provides-facts (collection)dns_records
+    scope (key)dns_records
+}
+
+service "tls_collector" {
+    requires-facts (key)dn
+    provides-facts (collection)tls_records
+    scope (key)tls_records
+}
+
+service "rdap_collector" {
+    requires-facts (key)dn
+    provides-facts (collection)rdap_records
+    scope (key)rdap_records
+}
+
+service "ip_collector" {
+    requires-facts (key)dns_records.a_records
+    provides-facts (collection)ip_data
+    scope (key).
+}
+
+service "rdns_collector" {
+    requires-facts (key)dns_records.a_records
+    provides-facts (collection)rdns_data
+    scope (key).
+}
+
+service "geo_collector" {
+    requires-facts (key)dns_records.a_records
+    provides-facts (collection)geo_data
+    scope (key).
+}
+
+// --- network classification ---
+
+service "dns_extractor" {
+    requires-facts (key)dns_records
+    provides-facts (collection)dns_features
+    scope (key)dns_features
+}
+
+service "dns_clf" {
+    requires-facts (key)dns_features
+    provides-facts (number)dns_score
+    provides-facts (string)dns_label
+    const (number)threshold 0.85
+}
+
+service "ip_clf" {
+    requires-facts (key)ip_data
+    provides-facts (number)ip_score
+    provides-facts (string)ip_label
+    const (number)threshold 0.85
+}
+
+service "geo_clf" {
+    requires-facts (key)geo_data
+    provides-facts (number)geo_score
+    provides-facts (string)geo_label
+    const (number)threshold 0.85
+}
+
+service "tls_clf" {
+    requires-facts (key)tls_records
+    provides-facts (number)tls_score
+    provides-facts (string)tls_label
+    const (number)threshold 0.85
+}
+
+service "rdap_clf" {
+    requires-facts (key)rdap_records
+    provides-facts (number)rdap_score
+    provides-facts (string)rdap_label
+    const (number)threshold 0.85
+}
+
+// --- dom visual ---
+
+service "html_dom_collector" {
+    requires-facts (key)dn
+    provides-facts (collection)html_dom
+    scope (key)html_dom
+    arg (number)max_size 5242880
+}
+
+service "screenshot_collector" {
+    requires-facts (key)dn
+    provides-facts (collection)screenshot_data
+    scope (key)screenshot_data
+    arg (string)viewport "1280x720"
+}
+
+service "dom_clf" {
+    requires-facts (key)html_dom
+    provides-facts (string)dom_label
+}
+
+service "visual_clf" {
+    requires-facts (key)screenshot_data
+    provides-facts (string)visual_label
+}
+
+// --- final case ---
+
+service "ensemble_clf" {
+    requires-facts (key)dns_score
+    requires-facts (key)ip_score
+    requires-facts (key)geo_score
+    requires-facts (key)tls_score
+    requires-facts (key)rdap_score
+    provides-facts (string)final_label
+    provides-facts (number)final_confidence
+    const (number)threshold 0.5
+}

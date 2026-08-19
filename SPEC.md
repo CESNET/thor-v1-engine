@@ -349,6 +349,11 @@ In addition to standard KDL types, KFC currently prescribes the following types:
   - relative keys are resolved against the current context, and `.` refers to the current item
   - keys can index collections using the dot syntax simply via numeric index
 - `service` - a string key pointing to a service, validated against the catalog schema
+- `const` - a string reference to a catalogue constant, in the form
+  `service.constant` (see [Catalogue constants](#catalogue-constants)).
+  Constants resolve to their declared value at compile time, so a
+  `const` reference is valid anywhere a literal value is — including
+  operator values like `gte=(const)lex_classifier.threshold`.
 
 ### Blocks
 
@@ -483,7 +488,8 @@ They can scale horizontally and are designed to be stateless, communicating
 via Kafka topics. The core engine uses them to fulfill the flow's requests.
 
 A service's entire world is two messages — a dispatch in and a result
-out — carried over the topics declared in its catalog entry. Services
+out — carried over the topics derived from its service name (see
+[Topic derivation](#topic-derivation)). Services
 never access the fact store: the dispatch message's `data.facts` is a
 complete snapshot of the service's `requires-facts`, read from the store
 by the engine, and the result message's `data.facts` is what the engine
@@ -497,19 +503,122 @@ the system code.
 We can utilize the KFC-defined types to define available services
 in the catalog as a KDL schema, reusing the same types for both.
 
-Services in the catalog shall use a `service` node with a service name
-as argument and the following children to declare their contract:
-- `input-topics <topic> [<topic> ...]` - the Kafka topic(s) the service consumes from
-- `output-topics <topic> [<topic> ...]` - the Kafka topic(s) the service produces to
-- `requires-facts <fact> [<fact> ...]` - the facts the service needs as input before it runs
-- `provides-facts <fact> [<fact> ...]` - the facts the service outputs to the store
-- `scope <scope>` (optional) - the scope of the service to narrow down from simply "domain"
-- any number of `arg <name> <type>` - the arguments the service accepts from `run`s
+The catalog is a KDL document whose top level consists only of `service`
+blocks, one per service. The `service` block takes a service name as its
+argument and declares the service's contract as its children.
+
+### Catalogue syntax
+
+The `service` node and its children, with types from the [Types](#types)
+section (`key`, `service`, `const`) plus the KDL standard types:
+
+```kdl
+service "dns_collector" {
+    requires-facts (key)dn
+    provides-facts (collection)dns
+    scope (key)dns
+    arg (number)timeout 1000
+    const (number)threshold 0.9
+}
+```
+
+- **`service <name>`** — top-level block. `<name>` is the identifier a
+  `run (service)<name>` references. Names are case-sensitive and must be
+  unique across the catalog. The name also determines the service's
+  Kafka topics (see [Topic derivation](#topic-derivation) below).
+- **`requires-facts <fact> [...]`** — the facts the service needs as
+  input before it runs. Each `<fact>` is a `key` naming a fact in the
+  store. A fact may carry an optional KDL type annotation
+  (`(collection)dns`); an unannotated fact defaults to type `string`.
+  Annotations are advisory in V1 — the typed fact space is an open
+  question (see [Fact store](#fact-store)).
+- **`provides-facts <fact> [...]`** — the facts the service outputs to
+  the store. Each `<fact>` is a `key` with the same optional type
+  annotation, defaulting to `string`. Names must not collide with the
+  reserved engine namespaces (`dn`, `origin`, `args`, `enlisted_at`,
+  `flow_version`, `state`, `verdict*`, `settled`, `gate-pass:*`);
+  a collision is a compile-time error (see [Reserved
+  namespaces](#rules)).
+- **`scope <path>`** — optional. `<path>` is a `key` dot path. Collector-
+  type services declare a scope so their `provides-facts` land under a
+  per-source namespace (`dns`, `rdap`, ...); a service dispatched inside
+  a scatter over a collection is scoped to `.` and writes per-element
+  facts under each element (see [Scoping](#rules)).
+  A service without `scope` writes its facts flat at the top level —
+  the norm for classifiers.
+- **`arg (type?)<name> [default]`** — optional, any number. The
+  arguments a `run` statement may pass to the service. `<name>` is the
+  property name the `run` sets, and may carry an optional KDL type
+  annotation (`arg (number)timeout`), matching the way `run
+  (service)<name>` and `eval (key)<fact>` are written; a name without
+  an annotation defaults to type `string`. An optional default value
+  may follow in KDL syntax (`arg (number)timeout 1000`). A `run`
+  passing an undeclared `arg`, or a value of the wrong type, is a
+  compile-time error. When a `run` omits an `arg` that declares a
+  default, the default is sent in the dispatch; an `arg` without a
+  default that is omitted from the `run` is absent from the dispatch.
+- **`const (type?)<name> <value>`** — optional, any number. A named
+  constant the service publishes for use by flow gates. `<name>` and
+  its optional type annotation are written exactly like `arg`; the
+  value is required and given in KDL syntax (`const (number)threshold
+  0.9`). Constants are the service-to-flow counterpart of `arg`: where
+  an `arg` is a per-invocation input a `run` passes to the service, a
+  `const` is a value the flow reads, so gates can reference
+  service-intrinsic thresholds by name instead of hardcoding them (see
+  [Catalogue constants](#catalogue-constants)).
 
 The correctness of the catalog is vital to ensure validity of the configured flow,
 since the compiled nodes' dependencies (and by extension their execution order) 
 are computed from the declared contracts. This model largely eliminates a whole
 class of bugs that could occur at runtime and also reduces the KFC complexity.
+
+#### Topic derivation
+
+A service's Kafka topics are derived from its name, not declared. A
+service `foo` consumes from `thor.dispatch.foo` and produces to
+`thor.result.foo`, per the [Topic conventions](#topic-conventions)
+table. The catalogue therefore contains no topic statements; adding a
+service to the catalog and deploying it is all it takes to bring up its
+topics.
+
+#### Catalogue constants
+
+A service's `const` children form its published constants. They are the
+service-to-flow counterpart of `arg`: an `arg` is a per-invocation input
+a `run` passes to the service, while a `const` is a value the flow
+reads. This is what lets gates reference service-intrinsic thresholds
+(`const (number)threshold 0.9` on `lex_classifier`) by name instead of
+hardcoding them into the flow:
+
+```kdl
+eval lex_score gte=(const)lex_classifier.threshold
+```
+
+A `const` reference is a dot path `service.constant`, where `service`
+must match a `service` block in the catalog and `constant` one of its
+`const` names. References are resolved at compile time: the value is
+inlined into the compiled gate condition in `flow.json`, so the runtime
+engine never reads the catalogue. Because the compiled artifact's
+`flow_version` is a content hash over the KFC and the catalogue
+([Compilation](#compilation)), a changed constant yields a new version.
+Constants never appear in dispatch messages — the service does not
+consume its own constants; the flow's gates do.
+
+#### Validation
+
+The catalog is validated at compile time, before any flow references it:
+
+- service names are unique and match a valid KDL identifier form
+- `requires-facts` and `provides-facts` entries have a declared type or
+  default to `string`
+- `provides-facts` names avoid the reserved engine namespaces
+- `scope` is a valid dot-path key
+- every `arg` a flow's `run` passes is declared in the catalog, with a
+  value of the declared type
+- `const` names are unique within their service
+- every `(const)` reference in a flow resolves to a declared constant,
+  and its value matches the type the referencing operator expects (e.g.
+  `gte` requires a number)
 
 The catalog also drives KFC validation: since both are static, the
 validator can run standalone (editor integration, CI lint) and complain

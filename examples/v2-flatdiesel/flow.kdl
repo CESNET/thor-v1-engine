@@ -5,7 +5,7 @@ step "lexical analysis" {
 
 gate "lex short circuit" case="malicious" {
     any {
-        eval lex_score gte=0.9
+        eval lex_score gte=(const)lex_classifier.threshold
         eval blocklist_hit
     }
 }
@@ -50,8 +50,8 @@ gate "network short circuit" case="malicious" {
 //
 
 step "dom visual" {
-    run html_dom_collector
-    run screenshot_collector
+    run html_dom_collector max_size=10485760
+    run screenshot_collector viewport="1920x1080"
     run dom_clf
     run visual_clf
 }
