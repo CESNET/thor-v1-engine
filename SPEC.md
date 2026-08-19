@@ -99,8 +99,9 @@ normative.
                    and dissolves during compilation.
 
   **settle**       A node reaching a terminal state: done, failed, or
-                   skipped. A scatter node settles when all its instances
-                   settle.
+                   skipped. Recorded in the `settled` map of the domain
+                   document (see [Fact store](#fact-store)). A scatter
+                   node settles when all its instances settle.
 
   **skip**         Terminal state indicating a node's required facts
                    were determined unavailable (not merely absent).
@@ -108,7 +109,30 @@ normative.
 
   **halt**         Terminal state for a flow. Emitted by a gate when
                    its condition evaluates true. All in-flight nodes are
-                   cancelled, and a final verdict is recorded.
+                   cancelled (best-effort — see [Best-effort
+                   cancelation](#best-effort-cancelation)), and a final
+                   verdict is recorded.
+
+  **envelope**     The JSON wrapper shared by every Kafka message,
+                   carrying `type`, `schema_version`, `correlation_id`,
+                   `domain`, `occurred_at`, and an optional `id` (see
+                   [Kafka Message Contracts](#kafka-message-contracts)).
+
+  **correlation ID** The opaque identifier assigned at enlist and copied
+                   verbatim onto every message of a domain's trail. A
+                   single filter on it reconstructs the domain's complete
+                   journey (see [Observability](#observability)).
+
+  **finish event** The `domain.finish` message the engine produces once
+                   a domain reaches a terminal state, after the terminal
+                   store write is acknowledged. It triggers the copy of
+                   the domain's facts into result storage and any
+                   downstream alerts.
+
+  **verdict threat** An optional threat-kind label (phishing, malware,
+                   spam, ...) recorded with a verdict. Free-form in V1;
+                   `null` when the flow does not classify further (see
+                   [Fact store](#fact-store)).
   ---------------- ------------------------------------------------------
 
 
@@ -123,35 +147,171 @@ node preconditions as part of handling that same message. Store-generated notifi
 (such as Redis keyspace notifications) must not be used as an eventing mechanism: they
 are fire-and-forget, and a single lost notification would leave a domain frozen forever.
 
-Facts are immutable once written. A collection is written atomically as a complete
-whole — it is either absent from the store or fully present, never partial. This
-follows from immutability, but it must be stated explicitly because scatter depends
-on it: a scatter node can only trigger on a complete collection, as it has no way
-of knowing when a partially written collection would be "done".
+### Key scheme
 
-The complete potential fact space for one domain COULD be typed ahead of time, as we know
-which services are available and what their output schema is, thanks to the service catalog.
-It is to be decided if such a strict typing is necessary or if a more flexible schema can be used.
+Each domain owns exactly one key:
+
+  ---------------- ------------------------------------------------------
+  `thor:domain:{dn}`   The single JSON document holding all facts for one
+                       domain. `dn` is the domain name as supplied at
+                       enlist, normalized to lowercase; it is never
+                       URL-encoded inside the key. Example key:
+                       `thor:domain:example.com`.
+  ---------------- ------------------------------------------------------
+
+There are no per-fact keys and no lock keys. Per-domain serialization is
+provided by Kafka partitioning (see [Kafka Message
+Contracts](#kafka-message-contracts)), not by store locks. Storing one
+JSON document per domain keeps collection writes atomic by construction —
+a result is applied as one `SET` of the whole document — and matches the
+nested, dot-addressable fact model used throughout this document (see
+[Example 3](#3-of-using-iterator-blocks-in-gates)). Per-fact dotted keys
+would force `MULTI`/`EXEC` transactions with conditional logic to make
+collection writes atomic, which is harder and not needed at V1 scale. The
+accepted tradeoff is a full-document read-modify-write per message; this
+is safe because the engine is the sole writer and per-domain processing
+is serialized. A flat dotted-key layout may be added later as a second
+write path without changing the message contracts, but it is a V1
+non-goal.
+
+### Document shape
+
+The document for one domain holds the base facts, engine bookkeeping
+(settlement, terminal state, verdict), and all service-produced facts:
+
+```jsonc
+// thor:domain:example.com
+{
+  // base facts, written by the engine at enlist (see Base facts)
+  "dn": "example.com",
+  "origin": "feed:alexa",
+  "args": { "mx": true, "source": "s3://inbound/x" },
+  "enlisted_at": "2026-08-19T09:30:00Z",
+  "flow_version": "h4x1",
+
+  // node settlement map — engine bookkeeping. Keys are node ids
+  // (e.g. "task:lex_clf_1", "gate:lex").
+  "settled": {
+    "task:lex_clf_1": { "status": "done", "at": "2026-08-19T09:30:01Z", "attempts": 1 },
+    "task:lex_clf_2": { "status": "failed", "at": "2026-08-19T09:30:02Z", "attempts": 1 },
+    "gate:lex":       { "status": "done", "at": "2026-08-19T09:30:03Z", "attempts": 1 }
+  },
+
+  // terminal state. Written once when the flow halts or exhausts.
+  "state": "halted",                  // "running" | "halted" | "exhausted"
+  "verdict": "malicious",             // gate case value; "halted" default for
+                                      // case-less gates; null for exhausted
+  "verdict_threat": "phishing",       // optional threat-kind (phishing, malware,
+                                      // spam, ...); null when the flow does not
+                                      // classify further. Free-form string in V1,
+                                      // may become an object (kind + confidence)
+                                      // in a later schema version.
+  "verdict_at": "2026-08-19T09:30:03Z",
+  "verdict_gate": "gate:lex",         // gate id that emitted it; null for exhausted
+  "verdict_case": "malicious",        // the gate's case property
+  "verdict_flow_version": "h4x1",     // flow_version the verdict was evaluated under
+
+  // gate pass marker facts (see Compilation, on_pass)
+  "gate-pass:lex": true,
+
+  // service-produced facts. The norm for collector-type services: each
+  // external source gets its own top-level scope namespace, forming an
+  // "all we know about this domain from <source>" dictionary.
+  "dns": {
+    "cname": { "value": "edge.example.net" },
+    "ip_addresses": [
+      { "ip": "192.168.1.1", "rtt": { "min": 300, "avg": 450, "max": 600 } },
+      { "ip": "192.168.1.2", "rtt": { "min": 310, "avg": 460, "max": 610 } }
+    ]
+  },
+  "rdap": {
+    "registrar": "Example Registrar LLC",
+    "created_at": "2010-05-04T00:00:00Z",
+    "registrant": { "name": "John Doe", "email": "john@example.net" }
+  },
+  "whois": {
+    "registrar": "Example Registrar LLC",
+    "nameservers": ["ns1.example.net", "ns2.example.net"]
+  },
+  "tls": {
+    "issuer": "Let's Encrypt",
+    "valid_from": "2026-06-01T00:00:00Z",
+    "valid_to": "2026-08-30T00:00:00Z"
+  },
+
+  // flat, unscoped classifier output
+  "lex_clf_1": { "score": 0.92, "label": "malicious" }
+}
+```
+
+### Rules
+
+- **Immutability.** Facts are written once, never mutated in place. If a
+  service's contract is violated — a second result carrying a fact that
+  already exists — the engine drops the duplicate and logs a violation;
+  it does not overwrite.
+- **Atomic collection writes.** A collection is written atomically as a
+  complete whole — it is either absent from the store or fully present,
+  never partial. This follows from immutability, but it must be stated
+  explicitly because scatter depends on it: a scatter node can only
+  trigger on a complete collection, as it has no way of knowing when a
+  partially written collection would be "done". Under the single-document
+  layout this is automatic: a collection appears or is absent in exactly
+  one `SET`.
+- **Reserved namespaces.** `dn`, `origin`, `args`, `enlisted_at`,
+  `flow_version`, `state`, `verdict*`, `settled`, and `gate-pass:*` are
+  reserved for the engine. Services must not declare `provides-facts`
+  that collide with them (validated at catalog compile time).
+
+##### Scoping is the norm for collectors
+
+- **Scoping is the norm for collectors.** Collector-type services (DNS,
+  RDAP, WHOIS, TLS, HTML, ...) declare a `scope` in the catalog so their
+  output forms a per-source dictionary: the scope path becomes the
+  top-level namespace (`dns`, `rdap`, `whois`, `tls`, `html`, ...) and
+  the `provides-facts` keys land under it. A scatter over
+  `dns.ip_addresses` with a service scoped to `.` writes per-element
+  facts under each element. Classifiers typically have no scope and
+  write flat top-level facts.
+- **Atomic document write.** Handling one message is read document →
+  apply facts → write document. The document is the authoritative state
+  of the domain at any point in execution (see
+  [Terminology](#terminology)).
+- **Typed fact space (open question).** The complete potential fact space
+  for one domain COULD be typed ahead of time, as we know which services
+  are available and what their output schema is, thanks to the service
+  catalog. It is to be decided if such a strict typing is necessary or if
+  a more flexible schema can be used.
 
 ### Base facts
 
 Base facts are written by the engine at enlist time, before any node is
 evaluated, and are therefore always available to every flow. KFC configs
 and service contracts may reference them without declaring a producer.
+They appear verbatim as top-level keys of the domain document (see
+[Document shape](#document-shape)):
 
   ------------------ ----------------------------------------------------
-  **dn**             The domain name being processed.
+  **dn**             The domain name being processed. Key: `dn`. Source:
+                     the `domain` field of the enlist message.
 
   **origin**         Where the enlist request came from (feed name, API
-                     caller, manual submission).
+                     caller, manual submission). Key: `origin`. Source:
+                     `data.origin` of the enlist message.
 
   **args**           Free-form key-value arguments supplied with the
                      enlist request. An empty map when none were given.
+                     Key: `args`. Source: `data.args` of the enlist
+                     message.
 
-  **enlisted_at**    UTC timestamp of the enlistment.
+  **enlisted_at**    UTC timestamp of the enlistment. Key:
+                     `enlisted_at`. Source: `occurred_at` of the enlist
+                     message.
 
   **flow_version**   The compiled flow version this domain is pinned to
-                     (see [Version pinning](#version-pinning)).
+                     (see [Version pinning](#version-pinning)). Key:
+                     `flow_version`. Source: the version currently
+                     deployed at enlist time.
   ------------------ ----------------------------------------------------
 
 
@@ -322,6 +482,14 @@ are defined by the service catalog and run independently of the core engine.
 They can scale horizontally and are designed to be stateless, communicating
 via Kafka topics. The core engine uses them to fulfill the flow's requests.
 
+A service's entire world is two messages — a dispatch in and a result
+out — carried over the topics declared in its catalog entry. Services
+never access the fact store: the dispatch message's `data.facts` is a
+complete snapshot of the service's `requires-facts`, read from the store
+by the engine, and the result message's `data.facts` is what the engine
+writes back (see [Service boundary](#service-boundary) and [Kafka Message
+Contracts](#kafka-message-contracts)).
+
 Unlike the flow configuration, the service catalog is static and
 does not change during runtime. The user cannot modify it without touching
 the system code.
@@ -349,6 +517,281 @@ already while the KFC is being edited — about a `run` referencing a
 service that doesn't exist in the catalog, or a service invoked before
 its `requires-facts` could possibly be available. The same checks run as
 the first phase of compilation, so an invalid flow never compiles.
+
+
+## Kafka Message Contracts
+
+All engine and service communication happens over Kafka. This section
+defines the normative message shapes. Every message is a JSON envelope
+with a `type` discriminator, a `schema_version`, and a type-specific
+`data` object. Payloads are JSON in V1; binary encodings (Avro, protobuf)
+are a deliberate non-goal.
+
+### Envelope
+
+  ---------------- ------------------------------------------------------
+  **`id`**          Optional, producer-generated unique identifier
+                    (uuid v7 or ULID). Kafka already gives every record a
+                    native identity — its `(topic, partition, offset)`
+                    and ingestion timestamp — so `id` is only needed when
+                    a payload must carry its own identity outside the
+                    topic (long-term storage, re-publishing). The
+                    cross-message trail is `correlation_id`, never `id`
+                    or offsets.
+
+  **`type`**        Discriminator naming the message kind:
+                    `domain.enlist`, `service.dispatch`,
+                    `service.result`, `domain.finish`.
+
+  **`schema_version`** Integer, per type. Bumped when a type's `data`
+                    shape changes incompatibly. Consumers must be able to
+                    handle a higher version than they know (forward
+                    tolerance) or must reject loudly; silently
+                    misinterpreting a newer payload is never acceptable.
+
+  **`correlation_id`** Assigned at enlist; copied verbatim by every
+                    service from its input envelope to its output
+                    envelope. A single filter on it yields the complete
+                    trail of one domain (see [Observability](#observability)).
+
+  **`domain`**      The domain name being processed.
+
+  **`occurred_at`** UTC timestamp of when the event happened (event time,
+                    distinct from the broker's ingestion time).
+  ---------------- ------------------------------------------------------
+
+```jsonc
+{
+  "id": "evt_01J2...",             // optional — see "Native identity" above
+  "type": "domain.enlist",
+  "schema_version": 1,
+  "correlation_id": "c_01J2...",
+  "domain": "example.com",
+  "occurred_at": "2026-08-19T09:30:00Z",
+  "data": { /* type-specific */ }
+}
+```
+
+**Kafka record key.** Every message on every topic uses the record key
+`domain`. Kafka's partitioning then routes all messages for one domain to
+the same partition, and a partition is consumed by exactly one engine
+instance — per-domain ordering and serialization come natively, with no
+store locks and no custom sharding. Scaling horizontally means adding
+partitions and engine instances in the same consumer group; a single
+engine instance is the degenerate one-partition case. This rule is
+normative: the engine and all services must set the record key to the
+`domain` field.
+
+**Per-topic ordering caveat.** Per-domain ordering is guaranteed per
+topic; ordering across topics (a dispatch on `thor.dispatch.{service}`
+vs. the matching result on `thor.result.{service}`) is not. This is
+tolerated by design: the late-result rule drops results that arrive after
+a domain is terminal, and the finish event is produced only after the
+terminal store write is acknowledged (see [Domain finish](#domain-finish)).
+
+### Topic conventions
+
+  ---------------- ------------------------------------------------------
+  `thor.enlist`             `domain.enlist` messages (producer: API/feeds,
+                            consumer: engine).
+
+  `thor.dispatch.{service}` `service.dispatch` messages (producer:
+                            engine, consumer: the named service).
+
+  `thor.result.{service}`   `service.result` messages (producer: the
+                            named service, consumer: engine).
+
+  `thor.finish`             `domain.finish` messages (producer: engine,
+                            consumers: result-storage DB copier, alerting,
+                            feeds).
+  ---------------- ------------------------------------------------------
+
+Topic names are illustrative; the convention is that each service owns a
+dispatch topic and a result topic, and the engine owns enlist and finish.
+
+### Service boundary
+
+**Services never access the fact store.** A service has no store
+credentials and no store in its deployment, by design. Its entire world
+is one dispatch message in and one result message out. The dispatch's
+`data.facts` is a complete snapshot of the service's `requires-facts`,
+read from the store by the engine; anything the service needs must be in
+the message. The engine is the sole reader and writer of the store. This
+rule is normative and must not be relaxed: if a service needs more input,
+the flow's `requires-facts` contract (and thus the dispatch snapshot) is
+what grows — never a store read.
+
+### Message types
+
+#### 1. Domain enlist
+
+**type:** `domain.enlist`
+**topic:** `thor.enlist`
+
+Produced by the API or a feed; consumed by the engine.
+
+```jsonc
+{
+  "id": "evt_01J2...",
+  "type": "domain.enlist",
+  "schema_version": 1,
+  "correlation_id": "c_01J2...",
+  "domain": "example.com",
+  "occurred_at": "2026-08-19T09:30:00Z",
+  "data": {
+    "origin": "feed:alexa",       // feed name, API caller, manual
+    "args": { "mx": true }        // free-form key-value; empty {} when none
+  }
+}
+```
+
+On receipt the engine writes the base facts — `dn`, `origin`, `args`,
+`enlisted_at` (from `occurred_at`), and `flow_version` (the currently
+deployed version, pinning the domain, see
+[Version pinning](#version-pinning)) — and then evaluates the graph.
+
+#### 2. Service dispatch
+
+**type:** `service.dispatch`
+**topic:** `thor.dispatch.{service}`
+
+Produced by the engine; consumed by the named service.
+
+```jsonc
+{
+  "id": "evt_01J2...",
+  "type": "service.dispatch",
+  "schema_version": 1,
+  "correlation_id": "c_01J2...",
+  "domain": "example.com",
+  "occurred_at": "2026-08-19T09:30:01Z",
+  "data": {
+    "node_id": "task:lex_clf_1",    // which compiled node dispatched this
+    "service": "lex_clf_1",
+    "flow_version": "h4x1",         // pinned version of the dispatching domain
+    "args": { "threshold": 0.9 },   // run-statement properties the service accepts (catalog `arg`s)
+    "facts": {                      // COMPLETE input snapshot of the service's `requires-facts`,
+      "dn": "example.com",          // keyed by fact name, read from the store by the engine.
+      "lex_score_1": 0.87           // This is the service's ONLY input — see Service boundary.
+    }
+  }
+}
+```
+
+This message is the service's entire input contract. Dispatch payload
+size is bounded by the required-facts snapshot; for very large
+collections the engine must apply a documented cap, dropping the dispatch
+with a warning rather than silently omitting a `requires-facts`.
+
+#### 3. Service result
+
+**type:** `service.result`
+**topic:** `thor.result.{service}`
+
+Produced by the service; consumed by the engine.
+
+```jsonc
+{
+  "id": "evt_01J2...",
+  "type": "service.result",
+  "schema_version": 1,
+  "correlation_id": "c_01J2...",   // MUST equal the dispatch's correlation_id
+  "domain": "example.com",
+  "occurred_at": "2026-08-19T09:30:02Z",
+  "data": {
+    "node_id": "task:lex_clf_1",
+    "service": "lex_clf_1",
+    "outcome": "success",          // success | error | skip
+    "facts": {                     // values keyed by the service's `provides-facts`
+      "lex_score_1": 0.92,
+      "lex_label_1": "malicious"
+    },
+    "error": null                  // populated iff outcome=error; { code, message }
+  }
+}
+```
+
+- **Message `data.facts` are the facts.** The engine writes them into the
+  store under the node's scope; `provides-facts` names become fact keys.
+  Collectors with a declared `scope` land under their per-source
+  namespace (see [Scoping](#scoping-is-the-norm-for-collectors) in
+  [Fact store](#fact-store)); unscoped classifiers land flat.
+- **`outcome` semantics.** `outcome=skip` means the service determined a
+  required fact was *unavailable* (not merely absent): the engine writes
+  no facts and marks the node `skipped`. `outcome=error` means the engine
+  writes no facts and marks the node `failed`. The missing-fact semantics
+  of [Missing facts](#missing-facts) then apply to any `eval` referencing
+  the facts the node was to provide.
+
+##### Late-result rule
+
+- **Late-result rule.** If the domain's `state` is already `halted` or
+  `exhausted`, the engine consumes the message and drops it — no store
+  write, no settlement change — and logs it for observability. This is
+  the V1 cancelation mechanism: a halt stops new dispatches, and
+  in-flight service work is left to finish with its result discarded.
+  There is no cancel message type (see [Non-goals](#non-goals-v1)).
+- **Duplicate-result rule.** If a fact carried by a result already exists
+  in the store, the engine drops the duplicate and logs a contract
+  violation. Facts are immutable; the store is never overwritten.
+- **Retries.** The `attempts` count lives in the settlement record. A
+  failed service may be retried a finite number of times per node
+  (per-node policy — to be decided, see TODO); a success is never
+  retried.
+
+#### 4. Domain finish {#domain-finish}
+
+**type:** `domain.finish`
+**topic:** `thor.finish`
+
+Produced by the engine (not by any service) when a domain reaches a
+terminal state — halt or exhausted. Consumed by the result-storage DB
+copier, alerting, and feeds.
+
+```jsonc
+{
+  "id": "evt_01J2...",
+  "type": "domain.finish",
+  "schema_version": 1,
+  "correlation_id": "c_01J2...",
+  "domain": "example.com",
+  "occurred_at": "2026-08-19T09:30:03Z",
+  "data": {
+    "state": "halted",             // halted | exhausted
+    "verdict": "malicious",        // gate case, or "halted" default, or null for exhausted
+    "verdict_threat": "phishing",  // optional threat-kind value; null when unclassified
+    "verdict_gate": "gate:lex",    // gate id that emitted it, or null
+    "flow_version": "h4x1",
+    "finished_at": "2026-08-19T09:30:03Z",
+    "store_key": "thor:domain:example.com"  // so the copier can read the full fact doc
+  }
+}
+```
+
+The finish event deliberately carries only terminal info and pointers,
+not the full fact set — the copier reads the store via `store_key`.
+
+- **Write-then-emit.** The engine writes the terminal state and verdict
+  record to the store and waits for a successful write acknowledgement
+  *before* producing the finish event. If the store write fails, no
+  finish event is produced and the write is retried. A consumer of
+  `thor.finish` can therefore rely on the domain's fact document being
+  durable and complete in the store — this is what makes the downstream
+  copy to result storage safe without an extra availability check.
+- **Exactly one finish event per domain.** Produced after the terminal
+  store write; late results arriving after it are dropped (see
+  [Late-result rule](#late-result-rule)).
+- **Exhausted domains finish too.** A domain that exhausts all evidence
+  (no nodes left, no gate halted) finishes with `state:exhausted`,
+  `verdict:null`, `verdict_gate:null`.
+
+### Best-effort cancelation
+
+A halt stops new dispatches for the domain immediately. In-flight service
+work is left to run to completion; its result, if it arrives after the
+terminal state, is consumed and dropped (not written, not settled). No
+cancel message type exists in V1 — this is the accepted tradeoff for
+keeping the message surface minimal, and it is listed as a V1 non-goal.
 
 
 ## Compilation
@@ -401,6 +844,12 @@ Emit a gate node with:
 - `on_halt`: write `state:halted` and `verdict:{case}` facts, where `case`
   is the gate's `case` property; a gate without `case` records the
   default verdict `halted`
+
+These writes are the terminal store write — the `state`, `verdict*`, and
+`gate-pass:*` keys of the domain document (see [Document
+shape](#document-shape)). The engine acknowledges that write before
+producing the `domain.finish` event (see [Domain
+finish](#domain-finish)).
 
 Set `prev_gate_pass` = `gate-pass:{name}`. Reset `step_siblings`.
 
@@ -456,14 +905,28 @@ Two rules make a domain's journey reconstructible:
 
 - **Correlation ID.** Every enlist request is assigned a correlation ID,
   and every Kafka message that follows from it — service dispatches,
-  service results, engine writes — must carry it. Services are required
-  by contract to copy the correlation ID from their input to their
-  output. A single filter on that ID then yields the complete trail of
-  one domain across the engine, all services, and the store.
+  service results, engine writes — must carry it. It is a mandatory
+  field of the message [envelope](#envelope), never buried in `data`.
+  Services are required by contract to copy the correlation ID from
+  their input to their output. A single filter on that ID then yields
+  the complete trail of one domain across the engine, all services, and
+  the store.
 - **Verdicts carry their reason.** A verdict is never a bare label. It is
   recorded together with the id of the gate that emitted it, the gate's
   `case`, and the `flow_version` it was evaluated under. A verdict that
   cannot be attributed to a specific gate and case is a bug.
+
+The trail ends with the `domain.finish` event on `thor.finish`, produced
+only after the terminal store write is acknowledged (see [Domain
+finish](#domain-finish)). Two drop rules keep the store consistent and
+are visible in the logs:
+
+- **Late results.** A service result for a domain whose `state` is
+  already `halted` or `exhausted` is consumed and dropped — no store
+  write, no settlement change.
+- **Duplicate results.** A result carrying a fact that already exists in
+  the store is dropped and logged as a contract violation; facts are
+  immutable and never overwritten.
 
 
 ## Non-goals (V1)
@@ -480,6 +943,18 @@ semantics obvious:
   paths (see the OPEN note under [Gate](#gate)).
 - **Fact mutation, TTLs, retention.** Facts are immutable, and V1 defines
   no expiry or cleanup policy for settled domains.
+- **Cancel messages.** Cancellation is best-effort: a halt stops new
+  dispatches, and results arriving after a domain is terminal are
+  dropped. There is no `service.cancel` message type (see
+  [Best-effort cancelation](#best-effort-cancelation)).
+- **Per-fact store keys.** The store keeps one JSON document per domain,
+  not one key per fact; a flat dotted-key layout is not V1 (see
+  [Fact store](#fact-store)).
+- **Services reading the store.** Services are pure Kafka endpoints: a
+  dispatch in, a result out. They never access the fact store (see
+  [Service boundary](#service-boundary)).
+- **Non-JSON payloads.** Kafka payloads are JSON in V1; Avro, protobuf,
+  and other binary encodings are out of scope.
 
 
 ## Examples
@@ -540,7 +1015,10 @@ That's all. For our flow this might look like this:
 7. The gate node takes the results, runs its logic (`lex_score_1 > 0.9 || lex_score_2 > 0.9`)
    and writes its result to the fact store as well. It may also change the domain's evaluation
    state to halt the flow execution.
-8. The engine continues to run, as it has other domains to tend to.
+8. Having reached a terminal state, the engine waits for the terminal store write to be
+   acknowledged and then publishes a `domain.finish` event to `thor.finish`, which triggers
+   the copy of the domain's facts into result storage.
+9. The engine continues to run, as it has other domains to tend to.
 
 The same sequence as a diagram:
 
@@ -661,4 +1139,4 @@ to comply with the XML spec.
 ----
 TODO:
   - maybe gate insides as grammar
-  - how the engine works as event loop
+  - per-node retry policy (how many attempts before a node settles as failed)
