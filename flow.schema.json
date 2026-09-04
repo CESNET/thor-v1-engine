@@ -127,7 +127,7 @@
         },
         "produces": {
           "type": "array",
-          "description": "Fact keys this node writes to the store (per the service's provides-facts, or the gate's on_pass). Empty for gate nodes.",
+          "description": "Fact keys this node writes to the store. For a task: the service's provides-facts. For a scatter: the gather collection keys declared by its children. For a gate: its on_pass fact.",
           "items": { "type": "string" },
           "uniqueItems": true
         },
@@ -184,6 +184,10 @@
       "required": ["op", "operands"],
       "properties": {
         "op": { "enum": ["all", "any"] },
+        "key": {
+          "type": "string",
+          "description": "Optional collection key for the iterator form (all/any over a collection). Present when the group iterates a collection; the operands' relative keys ('.') resolve per element."
+        },
         "operands": {
           "type": "array",
           "description": "Sub-conditions. 'all' is true when every operand is true (AND); 'any' when at least one is true (OR).",
@@ -207,6 +211,7 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["op", "key"],
+      "description": "Atomic fact comparison. With no operator property at all it is a truthiness test: true when the fact exists and its value is truthy (non-false, non-null, non-zero, non-empty).",
       "properties": {
         "op": { "const": "eval" },
         "key": {

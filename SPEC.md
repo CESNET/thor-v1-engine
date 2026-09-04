@@ -108,10 +108,17 @@ normative.
                    Propagates automatically to dependent nodes.
 
   **halt**         Terminal state for a flow. Emitted by a gate when
-                   its condition evaluates true. All in-flight nodes are
-                   cancelled (best-effort — see [Best-effort
-                   cancelation](#best-effort-cancelation)), and a final
-                   verdict is recorded.
+                    its condition evaluates true. All in-flight nodes are
+                    cancelled (best-effort — see [Best-effort
+                    cancelation](#best-effort-cancelation)), and a final
+                    verdict is recorded.
+
+  **exhausted**    Terminal state for a flow. No gate halted, no node is
+                    running, and no node can ever become eligible again
+                    (a `skipped` fact permanently blocks its direct
+                    dependents — see [Skip propagation and
+                    exhaustion](#skip-propagation-and-exhaustion)).
+
 
   **envelope**     The JSON wrapper shared by every Kafka message,
                    carrying `type`, `schema_version`, `correlation_id`,
@@ -190,7 +197,8 @@ The document for one domain holds the base facts, engine bookkeeping
   "flow_version": "h4x1",
 
   // node settlement map — engine bookkeeping. Keys are node ids
-  // (e.g. "task:lex_clf_1", "gate:lex").
+  // (e.g. "task:lex_clf_1", "gate:lex"). attempts and retry_log are
+  // copied verbatim from the service result (see Service result).
   "settled": {
     "task:lex_clf_1": { "status": "done", "at": "2026-08-19T09:30:01Z", "attempts": 1 },
     "task:lex_clf_2": { "status": "failed", "at": "2026-08-19T09:30:02Z", "attempts": 1 },
@@ -323,7 +331,82 @@ They appear verbatim as top-level keys of the domain document (see
   ------------------ ----------------------------------------------------
 
 
-## Flow Configuration Syntax
+## Lifecycle: skip, propagation, and exhaustion
+
+A domain is a small state machine. It runs while at least one node can
+still run, and it reaches a terminal state — `halted` or `exhausted` —
+the moment no node can ever run again. This section is the normative
+rule for those two transitions.
+
+### Skip propagation
+
+A task node settles `skipped` when its service reports
+`outcome=skip`, and it writes no facts. The engine then propagates the
+skip transitively over `wait_for_facts` edges only:
+
+1. Take a node X that just settled `skipped` (or `failed` — the same
+   rule applies to both).
+2. For every fact F in X's `produces` (for a gate, also its `on_pass`
+   fact), mark F permanently unavailable.
+3. For every node Y whose `wait_for_facts` contains F, if Y is not yet
+   settled, settle Y `skipped` as well (a node can never run if even
+   one of its required facts is permanently unavailable), and recurse
+   into step 2 with Y in place of X.
+
+Propagation is **strict**: a single permanently-unavailable required
+fact is enough to skip the dependent. There is no threshold, no
+fallback, and no re-check of the node's other facts. A node that waits
+on a gate `on_pass` fact therefore skips when that gate halts (the
+halt records `state: halted` and the gate never writes `on_pass`),
+which is exactly what stops the downstream pipeline on an early
+verdict.
+
+Gates do not start propagation on their own. A gate's skip happens
+through the same rule as any other node (it waits on `on_pass` and its
+condition keys), and a gate whose condition references a missing fact
+evaluates that operator as false — see [Missing
+facts](#missing-facts); the gate itself is not skipped because a fact
+was missing.
+
+A scatter node's propagation is per-instance. Each `.`-scoped child
+instance is one unit; if one instance skips, only the facts it would
+have written under its element become unavailable. The scatter itself
+settles when all its instances settle, and a skip of one instance does
+not affect the others. A service that consumes the whole collection
+after the scatter must handle missing fields on individual elements
+itself — the missing-fact rules below apply to whole keys, not to
+fields inside a present collection.
+
+### Exhaustion
+
+A domain is **idle** after the engine has applied a message — fact
+writes, gate evaluation, settlement updates — when none of the
+following holds for any node in the flow:
+
+- it is not settled and all its `wait_for_facts` keys are present,
+- it is not settled and all its `wait_for_settled` ids have settled
+  (for gates), plus its `wait_for_facts` keys are present,
+- it is running (dispatched, result not yet consumed).
+
+When a domain is idle and no gate has halted it, the flow is
+**exhausted**: the engine writes `state: exhausted`,
+`verdict: null`, `verdict_gate: null`, `verdict_threat: null`,
+`verdict_at`, and `verdict_flow_version`, acknowledges that store
+write, and then produces the `domain.finish` event (see [Domain
+finish](#domain-finish)). A domain is also exhausted when every
+remaining unsettled node is transitively skipped — the propagation
+walk above settles them all, after which no node can match any
+eligibility rule.
+
+The same check runs at every quiescent point — after every message is
+fully handled (fact write + gate evaluation + settlements), not on a
+timer. An idle domain whose gates have not halted is by definition
+finished with all available evidence; there is nothing for a later
+message to wake.
+
+Early halt dominates exhaustion. If a gate halts in the same message
+that would otherwise make the domain idle, the halt terminal write
+wins and the domain finishes `halted`, not `exhausted`.
 
 The KDL Flow Configuration (KFC) is a human-readable domain-specific 
 KDL-based configuration language for defining flow behavior. It reads
@@ -465,6 +548,12 @@ Eval can use the following `operator`s as properties:
 - `exists` - fact presence in the store equals (bool)value
 - `in` - fact value is a member of the (key)value collection
 
+An `eval` with no operator at all is a truthiness test: it is true when
+the fact exists and its value is truthy (a non-false, non-null, non-zero,
+non-empty value). It compiles to an operator-free
+`{ "op": "eval", "key": "..." }` leaf — see [Conditions](#conditions) —
+and inherits the missing-fact semantics below (a missing fact is false).
+
 Aggregating operators (`sum`, `avg`, ...) are deliberately not provided.
 That complexity belongs in a service, whose scalar result the simple
 operators above can then evaluate.
@@ -528,6 +617,14 @@ service "dns_collector" {
     arg (number)timeout 1000
     const (number)threshold 0.9
 }
+
+service "ip_collector" {
+    requires-facts (key).ip
+    provides-facts (number)risk
+    provides-facts (string)label
+    scope (key).
+    timeout (number)10000
+}
 ```
 
 - **`service <name>`** — top-level block. `<name>` is the identifier a
@@ -578,6 +675,36 @@ service "dns_collector" {
   `const` is a value the flow reads, so gates can reference
   service-intrinsic thresholds by name instead of hardcoding them (see
   [Catalogue constants](#catalogue-constants)).
+- **`timeout (number)<ms>`** — required, exactly one. The engine-side
+  deadline for one dispatch of this service, in milliseconds, measured
+  from dispatch. On expiry the node settles `failed` (see [Timeout
+  rule](#service-result)). There is no engine-wide default: the right
+  deadline depends entirely on what the service does — a lexical
+  scorer and an agent crawling a live web are orders of magnitude
+  apart — so the catalogue author must state it explicitly. A service
+  that needs no special deadline still declares one deliberately.
+
+#### Services and collections
+
+There is no per-element vs whole-collection service kind. A service
+simply declares `requires-facts`; each entry is one key read from the
+document as-is — a primitive, an object, or a whole `(collection)`
+key delivered as one JSON list. How the service interprets a
+collection's elements (including any per-element fields written under
+them by scatter instances) is its own business. Skipped or failed
+scatter instances leave elements without the fields they would have
+written — the collection is still delivered whole, and the consuming
+service must tolerate missing per-element data; declaring the
+dependency is exactly what makes the compiler order it after the
+scatter. If a flow instead needs one verdict per element, the natural
+expression is to `run` the classifier inside the same `scatter` block,
+where its `requires-facts` are relative to the element (`.`) and it
+receives one dispatch per element. The choice — run per element in
+the scatter, or run once after it with the whole collection — is made
+by where the flow author places the `run` statement. The engine
+itself never flattens, gathers, or copies per-element facts into
+flattened collections; facts exist only where their producer's scope
+put them.
 
 The correctness of the catalog is vital to ensure validity of the configured flow,
 since the compiled nodes' dependencies (and by extension their execution order) 
@@ -631,6 +758,8 @@ The catalog is validated at compile time, before any flow references it:
 - every `(const)` reference in a flow resolves to a declared constant,
   and its value matches the type the referencing operator expects (e.g.
   `gte` requires a number)
+- every service declares exactly one `timeout`, a positive number of
+  milliseconds
 
 The catalog also drives KFC validation: since both are static, the
 validator can run standalone (editor integration, CI lint) and complain
@@ -842,7 +971,11 @@ Produced by the service; consumed by the engine.
       "lex_score_1": 0.92,
       "lex_label_1": "malicious"
     },
-    "error": null                  // populated iff outcome=error; { code, message }
+    "error": null,                 // populated iff outcome=error; { code, message }
+    "attempts": 3,                 // attempts the service made internally before this outcome
+    "retry_log": [                 // optional; one entry per retried attempt
+      { "code": "rate_limited", "wait_ms": 2000 }
+    ]
   }
 }
 ```
@@ -870,10 +1003,20 @@ Produced by the service; consumed by the engine.
 - **Duplicate-result rule.** If a fact carried by a result already exists
   in the store, the engine drops the duplicate and logs a contract
   violation. Facts are immutable; the store is never overwritten.
-- **Retries.** The `attempts` count lives in the settlement record. A
-  failed service may be retried a finite number of times per node
-  (per-node policy — to be decided, see TODO); a success is never
-  retried.
+- **Retry metadata in the result.** A service may retry a transient
+  failure (rate limit, upstream timeout) internally before responding;
+  retry policy is the service's own concern, since it alone knows its
+  limits, and all retrying must fit inside the service's declared
+  `timeout`. The result carries the `attempts` count and an optional
+  `retry_log`; the engine copies both verbatim into the node's
+  settlement record for observability. The engine itself never retries:
+  it sees exactly one outcome per dispatch.
+- **Timeout rule.** If no result for a dispatched node arrives within
+  the service's catalogue `timeout` (ms from dispatch), the engine
+  settles the node `failed` with timeout recorded as the reason. A
+  result arriving after that is dropped and logged by the late-result
+  reasoning above — the node is already settled and its facts
+  permanently unavailable, propagating skips to dependents as usual.
 
 #### 4. Domain finish {#domain-finish}
 
@@ -945,9 +1088,17 @@ variables.
                        implicitly waits for this fact before it may be
                        dispatched.
 
-  **step_siblings**    Accumulator of node identifiers compiled within the
-                       current step. Reset when a gate is compiled. The gate
-                       waits for all siblings to settle.
+  **step_siblings**    Accumulator of node identifiers compiled so far in
+                       the flowwalk since the start of the document (or the
+                       last **step boundary**). A gate takes the whole
+                       accumulator as its `wait_for_settled` and the
+                       accumulator is then **reset**, so a gate waits for
+                       everything compiled since the previous gate — and
+                       two consecutive gates wait for the same set of
+                       siblings. The accumulator is *not* reset by a step,
+                       so a gate compiles waits that cross step boundaries;
+                       steps are an authoring device only and have no
+                       runtime meaning.
 
   **key_scope**        The fact key path of the enclosing scatter block, or
                        null if not inside a scatter. Inherited by all task
@@ -959,7 +1110,10 @@ variables.
 **run service_id**
 
 Emit a task node with:
-- `wait_for_facts`: `...service.requires-facts`, `prev_gate_pass` (if non-null)
+- `wait_for_facts`: `...service.requires-facts`, `prev_gate_pass` (if non-null).
+  Inside a scatter this inheritance is what keeps per-element instances
+  gated behind the lex gates — a `gate-pass:*` key here is absolute and
+  reads from the store once per domain, not per element.
 - `scope`: `key_scope` (if non-null)
 - `produces`: `...service.provides-facts`
 
@@ -968,8 +1122,10 @@ Append node id to `step_siblings`.
 **scatter collection.path { ... }**
 
 Set `key_scope` = collection.path. Recurse into children using updated
-context. Wrap emitted children in a scatter node. Reset `key_scope`.
-Append scatter node id to `step_siblings`.
+context. Wrap emitted children in a scatter node with `produces` empty —
+the children's results live under the elements of the scattered
+collection, so the scatter node itself produces no new top-level fact.
+Reset `key_scope`. Append scatter node id to `step_siblings`.
 
 **gate name { ... }**
 
@@ -1053,9 +1209,14 @@ The artifact contains:
                       store before the node may be dispatched. For a task
                       node: the service's `requires-facts`, plus the pass
                       facts of every gate compiled before it
-                      (`prev_gate_pass`). For a gate: empty — a gate waits
-                      on settlement, not facts. For a scatter: the
-                      collection key it iterates.
+                      (`prev_gate_pass`). A key inside a scatter may be
+                      relative (`.foo`) — it then must hold within the
+                      element the instance runs for. For a gate: empty —
+                      a gate waits on settlement, not facts. For a
+                      scatter: the collection key it iterates plus the
+                      pass facts of every gate compiled before it (the
+                      scatter framework must not launch instances into
+                      a halted domain).
 
   **`wait_for_settled`** Array of node ids that must have settled (done,
                       failed, or skipped) before the node may be
@@ -1073,10 +1234,13 @@ The artifact contains:
                       per-source namespace; classifiers write flat.
 
   **`produces`**      Array of fact keys this node writes to the store:
-                      the service's `provides-facts` for a task, the
-                      collection key for a scatter, empty for a gate (a
-                      gate's `on_pass` fact is listed in `triggers`, not
-                      here).
+                      the service's `provides-facts` for a task; empty for
+                      a scatter — its children's results live under the
+                      elements of the scattered collection, so the scatter
+                      itself writes no top-level fact; `on_pass` for
+                      a gate. A gate halt writes `state`, `verdict*`, and
+                      `verdict_gate` as engine bookkeeping; those are not
+                      fact keys and are not listed here.
 
   **`service`**       Task only. The service name this node dispatches.
 
@@ -1114,11 +1278,69 @@ The artifact contains:
                       verdict `halted` for a gate without `case`.
   ------------------- ------------------------------------------------------
 
-- **`triggers`** — a reverse index mapping each fact name to the ids of
-  the nodes waiting on it, computed at compile time. When a fact arrives,
-  the engine looks up exactly the nodes that may have become eligible
-  instead of scanning the whole graph, keeping the event loop
+- **`triggers`** — a reverse index mapping each fact key to the ids of
+  the nodes waiting on it, computed at compile time from `wait_for_facts`
+  (+ implicit engine bookkeeping for base facts and gate `on_pass`
+  markers — e.g. a `dn`-trigger is created for every node whose
+  `wait_for_facts` contains `dn`; `gate-pass:{id}` gates are produced by
+  the gate itself, whose id is derived from the KFC). When a fact
+  arrives, the engine looks up exactly the nodes that may have become
+  eligible instead of scanning the whole graph, keeping the event loop
   O(affected nodes) rather than O(flow size).
+
+  The index contains only **absolute** keys; a relative key (`...`)
+  inside a scatter is compiled away (see below) and never appears in the
+  index — neither as a literal `".foo"` entry nor as a synthesized
+  absolute pattern.
+
+#### Per-element triggering inside a scatter
+
+The instances of a scatter child are domain-level tasks that happen to
+be keyed by an element index. Their *eligibility* is an engine-internal
+concept, not a compiled field, so this section is the normative rule for
+how the engine wakes them.
+
+- **Static pattern.** The scatter node has `scatter_collection: K` and
+  `children: [T1, T2, ...]`. Every relative `wait_for_facts` entry of
+  every child receives, at engine load, the static pattern
+  `K.<index>.<suffix>` where `<suffix>` is the relative key with its
+  leading dot stripped (`.risk` → `K.<index>.risk`).
+- **Arrival match.** A fact is written under `K.i.S` (by instance i of
+  a child). The engine computes the set of child instances that may
+  have become eligible as: for each child `Tc`, the (static) set of
+  suffixes `Tc` waits on, i.e. the collection of `<suffix>` parts of
+  its relative keys; the arrival contributes to instance `(Tc, i)`.
+  This is a map lookup keyed by child id + `(index, suffix)` pattern
+  precomputed at flow load — O(children × their relative waits) per
+  arrival, independent of collection size.
+- **Instance eligibility.** Instance `(Tc, i)` is dispatchable when all
+  of the following hold:
+  1. every relative key resolves within element `i` — for `.foo`, the
+     fact `K.i.foo` exists in the store,
+  2. every absolute key in `wait_for_facts` (e.g. `gate-pass:*`)
+     exists in the store,
+  3. instance `(Tc, i)` has not been dispatched or settled.
+  
+  When all conditions hold, the engine dispatches the service once,
+  with `data.facts` equal to the instance's snapshot: relative keys
+  read from element `K.i`, absolute keys from the document root. The
+  instance's `attempts`/`settled` bookkeeping is plain per-node
+  bookkeeping — one settled record per child node id, with the
+  element's settlement collapsed into the enclosing scatter's summary
+  (the scatter settles when all instances of all children settle).
+- **Empty collection and skip.** If the collection `K` does not exist
+  or is empty, the scatter settles immediately with zero instances and
+  no per-element evaluation is done — the scatter is complete by
+  construction. An instance that settles `skipped` (its service chose
+  `outcome=skip`, or one of its absolute `wait_for_facts` was marked
+  permanently unavailable by skip propagation) marks only its own
+  planned writes as permanently unavailable; the other elements and
+  the scatter settle normally.
+
+A flow author never writes any of this: per-element triggering is a
+consequence of placing a `run` inside a `scatter` block plus the
+service declaring relative `requires-facts`. The scatter node,
+`children`, and the engine-side pattern matching are all derived.
 
 #### Node ids
 
@@ -1435,4 +1657,3 @@ to comply with the XML spec.
 ----
 TODO:
   - maybe gate insides as grammar
-  - per-node retry policy (how many attempts before a node settles as failed)
