@@ -116,7 +116,7 @@
       "scope": null,
       "produces": ["ip_data"],
       "service": "ip_collector",
-      "scatter_context": ["dns_records", "a_records"]
+      "scatter_context": "dns_records.a_records"
     },
     {
       "id": "task:rdns_collector",
@@ -126,7 +126,7 @@
       "scope": null,
       "produces": ["rdns_data"],
       "service": "rdns_collector",
-      "scatter_context": ["dns_records", "a_records"]
+      "scatter_context": "dns_records.a_records"
     },
     {
       "id": "task:geo_collector",
@@ -136,7 +136,7 @@
       "scope": null,
       "produces": ["geo_data"],
       "service": "geo_collector",
-      "scatter_context": ["dns_records", "a_records"]
+      "scatter_context": "dns_records.a_records"
     },
     {
       "id": "gate:network-short-circuit",

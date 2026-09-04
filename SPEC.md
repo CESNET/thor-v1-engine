@@ -1026,7 +1026,7 @@ The artifact contains:
 
     // task only
     "service": "lex_clf_1",           // service dispatched by this node
-    "scatter_context": null,          // enclosing scatter's key segments, or null
+    "scatter_context": null,          // enclosing scatter's collection key, or null
 
     // scatter only
     "scatter_collection": "dns_records.a_records", // collection key iterated
@@ -1080,10 +1080,10 @@ The artifact contains:
 
   **`service`**       Task only. The service name this node dispatches.
 
-  **`scatter_context`** Task only. The collection key segments of the
-                      enclosing scatter (`["dns_records", "a_records"]`),
-                      or `null` outside a scatter. The engine dispatches
-                      one instance per collection element; the instance
+  **`scatter_context`** Task only. The collection key of the enclosing
+                      scatter (`"dns_records.a_records"`), or `null`
+                      outside a scatter. The engine dispatches one
+                      instance per collection element; the instance
                       writes its facts under the element's key path, and
                       relative keys (`.`) resolve against it.
 

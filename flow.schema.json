@@ -44,7 +44,7 @@
             "required": ["service", "scatter_context"],
             "properties": {
               "service": { "type": "string" },
-              "scatter_context": { "type": ["array", "null"] }
+              "scatter_context": { "type": ["string", "null"] }
             }
           }
         },
@@ -150,9 +150,8 @@
           "uniqueItems": true
         },
         "scatter_context": {
-          "type": ["array", "null"],
-          "description": "Task nodes inside a scatter only. The collection key segments of the enclosing scatter (e.g. ['dns_records', 'a_records']), or null outside a scatter. The engine dispatches one instance per collection element; the instance's relative key scope ('.') is the element, and keys written by the instance land under the element path.",
-          "items": { "type": "string" }
+          "type": ["string", "null"],
+          "description": "Task nodes inside a scatter only. The collection key of the enclosing scatter (e.g. 'dns_records.a_records'), or null outside a scatter. The engine dispatches one instance per collection element; the instance's relative key scope ('.') is the element, and keys written by the instance land under the element path."
         },
         "case": {
           "type": ["string", "null"],
