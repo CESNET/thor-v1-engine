@@ -1059,9 +1059,13 @@ The artifact contains:
 
   **`wait_for_settled`** Array of node ids that must have settled (done,
                       failed, or skipped) before the node may be
-                      dispatched. A gate waits for all preceding step
-                      siblings; the children of a scatter wait for their
-                      enclosing scatter node to settle.
+                      dispatched. Gates only: a gate waits for all
+                      preceding step siblings. Task and scatter nodes are
+                      data-driven — they wait on facts, never on
+                      settlement. In particular, the children of a
+                      scatter must not wait for their enclosing scatter;
+                      the scatter settles only when its children settle,
+                      so a child-side dependency would deadlock.
 
   **`scope`**         Fact key path under which this node's `produces`
                       land, or `null` for flat top-level facts. Collectors

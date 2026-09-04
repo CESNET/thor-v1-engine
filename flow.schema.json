@@ -121,7 +121,7 @@
         },
         "wait_for_settled": {
           "type": "array",
-          "description": "Node ids that must have settled (done, failed, or skipped) before this node may be dispatched. Gate nodes wait for all preceding step siblings; task nodes wait for the enclosing scatter (if any).",
+          "description": "Node ids that must have settled (done, failed, or skipped) before this node may be dispatched. Gates only: gate nodes wait for all preceding step siblings. Task and scatter nodes are data-driven and wait on facts; in particular, scatter children never wait for their enclosing scatter. The scatter node waiting for its children settling is implicit.",
           "items": { "type": "string" },
           "uniqueItems": true
         },
