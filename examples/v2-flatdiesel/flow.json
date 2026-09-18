@@ -219,7 +219,8 @@
       "scope": "html_dom",
       "produces": ["html_dom"],
       "service": "html_dom_collector",
-      "scatter_context": null
+      "scatter_context": null,
+      "args": { "max_size": 10485760 }
     },
     {
       "id": "task:screenshot_collector",
@@ -229,7 +230,8 @@
       "scope": "screenshot_data",
       "produces": ["screenshot_data"],
       "service": "screenshot_collector",
-      "scatter_context": null
+      "scatter_context": null,
+      "args": { "viewport": "1920x1080" }
     },
     {
       "id": "task:dom_clf",

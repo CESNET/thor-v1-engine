@@ -44,7 +44,8 @@
             "required": ["service", "scatter_context"],
             "properties": {
               "service": { "type": "string" },
-              "scatter_context": { "type": ["string", "null"] }
+              "scatter_context": { "type": ["string", "null"] },
+              "args": { "type": "object" }
             }
           }
         },
@@ -80,7 +81,8 @@
           "then": {
             "properties": {
               "service": false,
-              "scatter_context": false
+              "scatter_context": false,
+              "args": false
             }
           }
         },
@@ -138,6 +140,11 @@
         "service": {
           "type": "string",
           "description": "Service name dispatched by this node. Task nodes only."
+        },
+        "args": {
+          "type": "object",
+          "description": "Task nodes only, optional. The service arguments resolved at compile time: the catalogue `arg` defaults overridden by the property=value pairs on the KFC `run` statement. Absent when the service declares no `arg` and the `run` passes none. The engine copies this into data.args of the dispatch, where the domain's enlist args then override it per the precedence in 'Service boundary'. Without this field the flow-baked values could not reach a dispatch at all, since the engine never reads the KFC or the catalogue.",
+          "additionalProperties": true
         },
         "scatter_collection": {
           "type": "string",
