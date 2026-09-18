@@ -383,10 +383,17 @@ A domain is **idle** after the engine has applied a message — fact
 writes, gate evaluation, settlement updates — when none of the
 following holds for any node in the flow:
 
-- it is not settled and all its `wait_for_facts` keys are present,
-- it is not settled and all its `wait_for_settled` ids have settled
-  (for gates), plus its `wait_for_facts` keys are present,
+- it is not settled, all its `wait_for_facts` keys are present, and
+  all its `wait_for_settled` ids have settled,
 - it is running (dispatched, result not yet consumed).
+
+Both conditions of the first bullet are checked for every kind. They
+are vacuously true where the array is empty — a gate has no
+`wait_for_facts`, most tasks have no `wait_for_settled` — so the bullet
+reduces to the fact check for a task and to the settlement check for a
+gate. Stating them separately per kind would let an unsettled gate,
+whose `wait_for_facts` is empty, count as runnable before its siblings
+had settled.
 
 When a domain is idle and no gate has halted it, the flow is
 **exhausted**: the engine writes `state: exhausted`,
@@ -1119,16 +1126,26 @@ variables.
 
 **run service_id**
 
-Emit a task node with:
+Emit a node with `kind: "task"` and:
+- `id`: `task:{service}` (see [Node ids](#node-ids))
+- `service`: the service name the `run` names
+- `scatter_context`: the `scatter_collection` of the enclosing scatter
+  block, or `null` outside a scatter
 - `wait_for_facts`: `...service.requires-facts`, `prev_gate_pass` (if non-null).
   Inside a scatter this inheritance is what keeps per-element instances
   gated behind the lex gates — a `gate-pass:*` key here is absolute and
   reads from the store once per domain, not per element.
 - `scope`: `key_scope` (if non-null)
 - `produces`: `...service.provides-facts`
+- `args`: the service's catalogue `arg` defaults, overridden by the
+  `property=value` pairs on the `run` statement, each validated against
+  the declared `arg` name and type. Omitted when the result is empty.
+  Resolving this at compile time is what lets the engine build a
+  dispatch without ever reading the KFC or the catalogue.
 - `wait_for_settled`: for every `requires-facts` key K that equals the
-  `scatter_collection` of some scatter node, or is an ancestor of it, the
-  id of that scatter node. This is what orders a whole-collection
+  `scatter_collection` of some scatter node, or is an ancestor of it on
+  the dot path (`dns_records` is an ancestor of `dns_records.a_records`),
+  the id of that scatter node. This is what orders a whole-collection
   consumer after the per-element work that enriches the collection. A
   node compiled *inside* that scatter is exempt, it is one of the
   instances doing the enriching.
@@ -1137,16 +1154,36 @@ Append node id to `step_siblings`.
 
 **scatter collection.path { ... }**
 
-Set `key_scope` = collection.path. Recurse into children using updated
-context. Wrap emitted children in a scatter node with `produces` empty —
-the children's results live under the elements of the scattered
-collection, so the scatter node itself produces no new top-level fact.
-Reset `key_scope`. Append scatter node id to `step_siblings`.
+Set `key_scope` = collection.path and recurse into the children using
+the updated context. Then emit a node with `kind: "scatter"` and:
+- `id`: `scatter:{collection key}` (see [Node ids](#node-ids))
+- `scatter_collection`: the collection key the block iterates
+- `children`: the ids of the task nodes emitted from the block's body
+- `wait_for_facts`: the collection key itself, plus `prev_gate_pass`
+  (if non-null)
+- `wait_for_settled`: empty. The scatter is data-driven, and its own
+  settlement is implicit — it settles once every instance of every
+  child has settled
+- `scope`: `null`
+- `produces`: empty. The children's results live under the elements of
+  the scattered collection, so the scatter node writes no fact of its
+  own
+
+Reset `key_scope`. Append the scatter node id to `step_siblings`. The
+children are ordinary task nodes and are *not* appended separately.
 
 **gate name { ... }**
 
-Emit a gate node with:
-- `wait_for_facts`: all `settled.id` of `step_siblings` (current accumulator)
+Emit a node with `kind: "gate"` and:
+- `id`: `gate:{slug of description}` (see [Node ids](#node-ids))
+- `wait_for_settled`: all ids in `step_siblings` (current accumulator)
+- `wait_for_facts`: empty. A gate waits on settlement, not on facts;
+  the keys its condition reads are resolved when it evaluates, and a
+  key that is missing then simply makes its operator false (see
+  [Missing facts](#missing-facts))
+- `scope`: `null`
+- `case`: the gate's `case` property, or `null`
+- `produces`: its `on_pass` fact
 - `condition`: compiled from the gate's condition block
 - `on_pass`: write `gate-pass:{name}` fact
 - `on_halt`: write `state:halted` and `verdict:{case}` facts, where `case`
@@ -1199,6 +1236,7 @@ The artifact contains:
     // task only
     "service": "lex_clf_1",           // service dispatched by this node
     "scatter_context": null,          // enclosing scatter's collection key, or null
+    "args": { "max_size": 10485760 }, // catalogue arg defaults + run properties
 
     // scatter only
     "scatter_collection": "dns_records.a_records", // collection key iterated
@@ -1219,7 +1257,13 @@ The artifact contains:
                       from the KFC, see [Node ids](#node-ids).
 
   **`kind`**          `task` | `scatter` | `gate`. Determines which
-                      kind-specific fields are present.
+                      kind-specific fields are present. One per KFC
+                      construct: a `run` statement compiles to a `task`,
+                      a `scatter` block to a `scatter` plus one `task`
+                      per `run` in its body, and a `gate` block to a
+                      `gate`. A `step` has no node — it is an authoring
+                      device and dissolves (see [Compilation rules per
+                      construct](#compilation-rules-per-construct)).
 
   **`wait_for_facts`** Array of fact keys that must be present in the
                       store before the node may be dispatched. For a task
@@ -1236,13 +1280,17 @@ The artifact contains:
 
   **`wait_for_settled`** Array of node ids that must have settled (done,
                       failed, or skipped) before the node may be
-                      dispatched. Gates only: a gate waits for all
-                      preceding step siblings. Task and scatter nodes are
-                      data-driven — they wait on facts, never on
-                      settlement. In particular, the children of a
-                      scatter must not wait for their enclosing scatter;
-                      the scatter settles only when its children settle,
-                      so a child-side dependency would deadlock.
+                      dispatched. A gate waits for all preceding step
+                      siblings. A scatter node never waits on settlement,
+                      and a task waits on it in exactly one case: when its
+                      `requires-facts` names a collection some scatter
+                      iterates, it waits for that scatter, so it reads the
+                      collection only after the per-element work has
+                      enriched it. Otherwise tasks are data-driven and wait
+                      on facts. In particular, the children of a scatter
+                      must not wait for their enclosing scatter; the
+                      scatter settles only when its children settle, so a
+                      child-side dependency would deadlock.
 
   **`scope`**         Fact key path under which this node's `produces`
                       land, or `null` for flat top-level facts. Collectors
@@ -1266,6 +1314,15 @@ The artifact contains:
                       instance per collection element; the instance
                       writes its facts under the element's key path, and
                       relative keys (`.`) resolve against it.
+
+  **`args`**          Task only, optional. The service arguments resolved
+                      at compile time: the catalogue `arg` defaults
+                      overridden by the `run` statement's properties.
+                      Absent when the service declares no `arg` and the
+                      `run` passes none. The engine copies this into
+                      `data.args` of the dispatch, where the domain's
+                      enlist `args` then override it (see [Service
+                      boundary](#service-boundary)).
 
   **`scatter_collection`** Scatter only. The collection key this scatter
                       iterates over.
