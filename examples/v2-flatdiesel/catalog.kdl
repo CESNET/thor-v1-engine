@@ -1,0 +1,161 @@
+// THOR V1 service catalogue (example).
+// One `service` node per service referenced by flow.kdl.
+// Topics are derived from the service name: thor.dispatch.{service} / thor.result.{service}.
+
+// --- lexical analysis ---
+
+service "lex_classifier" {
+    requires-facts (key)dn
+    provides-facts (number)lex_score
+    const (number)threshold 0.9
+    timeout (number)5000
+}
+
+service "blocklist_filter" {
+    requires-facts (key)dn
+    provides-facts (bool)blocklist_hit
+    timeout (number)2000
+}
+
+// --- dns tls collection ---
+
+service "zone_collector" {
+    requires-facts (key)dn
+    provides-facts (collection)zone_records
+    scope (key)zone_records
+    timeout (number)15000
+}
+
+service "dns_collector" {
+    requires-facts (key)dn
+    provides-facts (collection)a_records
+    provides-facts (string)cname
+    scope (key)dns_records
+    timeout (number)10000
+}
+
+service "tls_collector" {
+    requires-facts (key)dn
+    provides-facts (collection)tls_records
+    scope (key)tls_records
+    timeout (number)10000
+}
+
+service "rdap_collector" {
+    requires-facts (key)dn
+    provides-facts (collection)rdap_records
+    scope (key)rdap_records
+    timeout (number)15000
+}
+
+service "ip_collector" {
+    requires-facts (key).ip
+    provides-facts (number)risk
+    provides-facts (string)ip_label
+    scope (key).
+    timeout (number)5000
+}
+
+service "rdns_collector" {
+    requires-facts (key).ip
+    provides-facts (string)ptr
+    scope (key).
+    timeout (number)5000
+}
+
+service "geo_collector" {
+    requires-facts (key).ip
+    provides-facts (string)country
+    provides-facts (string)asn
+    scope (key).
+    timeout (number)5000
+}
+
+service "ip_clf" {
+    requires-facts (key).ip
+    requires-facts (key).risk
+    requires-facts (key).ptr
+    requires-facts (key).country
+    requires-facts (key).asn
+    provides-facts (number)ip_score
+    provides-facts (string)ip_verdict
+    scope (key).
+    const (number)threshold 0.85
+    timeout (number)5000
+}
+
+// --- network classification ---
+
+service "dns_extractor" {
+    requires-facts (key)dns_records
+    provides-facts (collection)dns_features
+    scope (key)dns_features
+    timeout (number)5000
+}
+
+service "dns_clf" {
+    requires-facts (key)dns_features
+    provides-facts (number)dns_score
+    provides-facts (string)dns_label
+    const (number)threshold 0.85
+    timeout (number)5000
+}
+
+service "tls_clf" {
+    requires-facts (key)tls_records
+    provides-facts (number)tls_score
+    provides-facts (string)tls_label
+    const (number)threshold 0.85
+    timeout (number)5000
+}
+
+service "rdap_clf" {
+    requires-facts (key)rdap_records
+    provides-facts (number)rdap_score
+    provides-facts (string)rdap_label
+    const (number)threshold 0.85
+    timeout (number)5000
+}
+
+// --- dom visual ---
+
+service "html_dom_collector" {
+    requires-facts (key)dn
+    provides-facts (collection)html_dom
+    scope (key)html_dom
+    arg (number)max_size 5242880
+    timeout (number)30000
+}
+
+service "screenshot_collector" {
+    requires-facts (key)dn
+    provides-facts (collection)screenshot_data
+    scope (key)screenshot_data
+    arg (string)viewport "1280x720"
+    timeout (number)30000
+}
+
+service "dom_clf" {
+    requires-facts (key)html_dom
+    provides-facts (string)dom_label
+    timeout (number)10000
+}
+
+service "visual_clf" {
+    requires-facts (key)screenshot_data
+    provides-facts (string)visual_label
+    timeout (number)10000
+}
+
+// --- final case ---
+
+service "ensemble_clf" {
+    requires-facts (key)dns_score
+    requires-facts (collection)dns_records
+    requires-facts (key)tls_score
+    requires-facts (key)rdap_score
+    provides-facts (string)final_label
+    provides-facts (number)final_confidence
+    const (number)threshold 0.5
+    timeout (number)15000
+}
