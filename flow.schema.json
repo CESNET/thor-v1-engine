@@ -129,7 +129,7 @@
         },
         "produces": {
           "type": "array",
-          "description": "Fact keys this node writes to the store. For a task: the service's provides-facts. For a scatter: the gather collection keys declared by its children. For a gate: its on_pass fact.",
+          "description": "Fact keys this node writes to the store. For a task: the service's provides-facts. For a scatter: empty, its children write under the elements of the scattered collection. For a gate: its on_pass fact.",
           "items": { "type": "string" },
           "uniqueItems": true
         },
@@ -165,7 +165,7 @@
           "description": "The gate's case property. When the gate halts the flow, this value is recorded as the domain's verdict; null records the default verdict 'halted'. Gate nodes only."
         },
         "condition": {
-          "description": "Compiled boolean condition of the gate, a tagged-ops tree, or null for non-gate nodes.",
+          "description": "Compiled boolean condition of the gate, a tagged-ops tree. Gate nodes only; the field is forbidden on other kinds.",
           "$ref": "#/$defs/condition"
         },
         "on_pass": {

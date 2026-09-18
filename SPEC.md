@@ -383,10 +383,17 @@ A domain is **idle** after the engine has applied a message — fact
 writes, gate evaluation, settlement updates — when none of the
 following holds for any node in the flow:
 
-- it is not settled and all its `wait_for_facts` keys are present,
-- it is not settled and all its `wait_for_settled` ids have settled
-  (for gates), plus its `wait_for_facts` keys are present,
+- it is not settled, all its `wait_for_facts` keys are present, and
+  all its `wait_for_settled` ids have settled,
 - it is running (dispatched, result not yet consumed).
+
+Both conditions of the first bullet are checked for every kind. They
+are vacuously true where the array is empty — a gate has no
+`wait_for_facts`, most tasks have no `wait_for_settled` — so the bullet
+reduces to the fact check for a task and to the settlement check for a
+gate. Stating them separately per kind would let an unsettled gate,
+whose `wait_for_facts` is empty, count as runnable before its siblings
+had settled.
 
 When a domain is idle and no gate has halted it, the flow is
 **exhausted**: the engine writes `state: exhausted`,
@@ -1136,8 +1143,9 @@ Emit a node with `kind: "task"` and:
   Resolving this at compile time is what lets the engine build a
   dispatch without ever reading the KFC or the catalogue.
 - `wait_for_settled`: for every `requires-facts` key K that equals the
-  `scatter_collection` of some scatter node, or is an ancestor of it, the
-  id of that scatter node. This is what orders a whole-collection
+  `scatter_collection` of some scatter node, or is an ancestor of it on
+  the dot path (`dns_records` is an ancestor of `dns_records.a_records`),
+  the id of that scatter node. This is what orders a whole-collection
   consumer after the per-element work that enriches the collection. A
   node compiled *inside* that scatter is exempt, it is one of the
   instances doing the enriching.
@@ -1272,13 +1280,17 @@ The artifact contains:
 
   **`wait_for_settled`** Array of node ids that must have settled (done,
                       failed, or skipped) before the node may be
-                      dispatched. Gates only: a gate waits for all
-                      preceding step siblings. Task and scatter nodes are
-                      data-driven — they wait on facts, never on
-                      settlement. In particular, the children of a
-                      scatter must not wait for their enclosing scatter;
-                      the scatter settles only when its children settle,
-                      so a child-side dependency would deadlock.
+                      dispatched. A gate waits for all preceding step
+                      siblings. A scatter node never waits on settlement,
+                      and a task waits on it in exactly one case: when its
+                      `requires-facts` names a collection some scatter
+                      iterates, it waits for that scatter, so it reads the
+                      collection only after the per-element work has
+                      enriched it. Otherwise tasks are data-driven and wait
+                      on facts. In particular, the children of a scatter
+                      must not wait for their enclosing scatter; the
+                      scatter settles only when its children settle, so a
+                      child-side dependency would deadlock.
 
   **`scope`**         Fact key path under which this node's `produces`
                       land, or `null` for flat top-level facts. Collectors
