@@ -28,7 +28,8 @@ service "zone_collector" {
 
 service "dns_collector" {
     requires-facts (key)dn
-    provides-facts (collection)dns_records
+    provides-facts (collection)a_records
+    provides-facts (string)cname
     scope (key)dns_records
     timeout (number)10000
 }

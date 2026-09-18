@@ -74,7 +74,7 @@
       "wait_for_facts": ["dn", "gate-pass:lex-short-circuit-malicious", "gate-pass:lex-short-circuit-benign"],
       "wait_for_settled": [],
       "scope": "dns_records",
-      "produces": ["dns_records"],
+      "produces": ["a_records", "cname"],
       "service": "dns_collector",
       "scatter_context": null
     },
@@ -101,7 +101,7 @@
     {
       "id": "scatter:dns_records.a_records",
       "kind": "scatter",
-      "wait_for_facts": ["dns_records", "gate-pass:lex-short-circuit-malicious", "gate-pass:lex-short-circuit-benign"],
+      "wait_for_facts": ["dns_records.a_records", "gate-pass:lex-short-circuit-malicious", "gate-pass:lex-short-circuit-benign"],
       "wait_for_settled": [],
       "scope": null,
       "produces": [],
@@ -273,7 +273,7 @@
       "id": "task:ensemble_clf",
       "kind": "task",
       "wait_for_facts": ["dns_score", "dns_records", "tls_score", "rdap_score", "gate-pass:dom-visual-short-circuit"],
-      "wait_for_settled": [],
+      "wait_for_settled": ["scatter:dns_records.a_records"],
       "scope": null,
       "produces": ["final_label", "final_confidence"],
       "service": "ensemble_clf",
@@ -298,7 +298,8 @@
       "task:ip_collector", "task:rdns_collector", "task:geo_collector", "task:ip_clf",
       "task:dns_extractor", "task:dns_clf", "task:tls_clf", "task:rdap_clf"
     ],
-    "dns_records": ["scatter:dns_records.a_records", "task:dns_extractor", "task:ensemble_clf"],
+    "dns_records.a_records": ["scatter:dns_records.a_records"],
+    "dns_records": ["task:dns_extractor", "task:ensemble_clf"],
     "dns_features": ["task:dns_clf"],
     "tls_records": ["task:tls_clf"],
     "rdap_records": ["task:rdap_clf"],

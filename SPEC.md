@@ -408,6 +408,8 @@ Early halt dominates exhaustion. If a gate halts in the same message
 that would otherwise make the domain idle, the halt terminal write
 wins and the domain finishes `halted`, not `exhausted`.
 
+## Flow Configuration Syntax
+
 The KDL Flow Configuration (KFC) is a human-readable domain-specific 
 KDL-based configuration language for defining flow behavior. It reads
 linearly top-down and helps to visualize the flow's structure and behavior
@@ -694,9 +696,17 @@ collection's elements (including any per-element fields written under
 them by scatter instances) is its own business. Skipped or failed
 scatter instances leave elements without the fields they would have
 written — the collection is still delivered whole, and the consuming
-service must tolerate missing per-element data; declaring the
-dependency is exactly what makes the compiler order it after the
-scatter. If a flow instead needs one verdict per element, the natural
+service must tolerate missing per-element data.
+
+Declaring the dependency is not by itself enough to order the consumer
+after the scatter. The collection key exists from the moment its
+producing collector settles, which is *before* any scatter instance has
+written a single per-element field, so a consumer gated only on
+`wait_for_facts` would race the scatter and read the collection
+un-enriched. The compiler closes this explicitly: a node whose
+`requires-facts` names a collection that some scatter iterates (or an
+ancestor of it) gets that scatter node added to its `wait_for_settled`
+(see [Compilation rules](#compilation-rules-per-construct)). If a flow instead needs one verdict per element, the natural
 expression is to `run` the classifier inside the same `scatter` block,
 where its `requires-facts` are relative to the element (`.`) and it
 receives one dispatch per element. The choice — run per element in
@@ -1116,6 +1126,12 @@ Emit a task node with:
   reads from the store once per domain, not per element.
 - `scope`: `key_scope` (if non-null)
 - `produces`: `...service.provides-facts`
+- `wait_for_settled`: for every `requires-facts` key K that equals the
+  `scatter_collection` of some scatter node, or is an ancestor of it, the
+  id of that scatter node. This is what orders a whole-collection
+  consumer after the per-element work that enriches the collection. A
+  node compiled *inside* that scatter is exempt, it is one of the
+  instances doing the enriching.
 
 Append node id to `step_siblings`.
 
