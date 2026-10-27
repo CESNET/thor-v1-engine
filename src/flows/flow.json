@@ -1,0 +1,76 @@
+{
+  "schema_version": 1,
+  "version": "7f8b3c1a2e4d5609b8f2a1e3c5d7b9a2",
+  "nodes": [
+    {
+      "id": "task:lex_clf_1",
+      "kind": "task",
+      "service": "lex_clf_1",
+      "scatter_context": null,
+      "wait_for_facts": [
+        "dn"
+      ],
+      "wait_for_settled": [],
+      "scope": null,
+      "produces": [
+        "lex_score_1"
+      ]
+    },
+    {
+      "id": "task:lex_clf_2",
+      "kind": "task",
+      "service": "lex_clf_2",
+      "scatter_context": null,
+      "wait_for_facts": [
+        "dn"
+      ],
+      "wait_for_settled": [],
+      "scope": null,
+      "produces": [
+        "lex_score_2"
+      ]
+    },
+    {
+      "id": "gate:lex-way-too-sus",
+      "kind": "gate",
+      "wait_for_facts": [],
+      "wait_for_settled": [
+        "task:lex_clf_1",
+        "task:lex_clf_2"
+      ],
+      "scope": null,
+      "produces": [
+        "gate-pass:lex-way-too-sus"
+      ],
+      "case": null,
+      "on_pass": "gate-pass:lex-way-too-sus",
+      "on_halt": "halted",
+      "condition": {
+        "op": "all",
+        "operands": [
+          {
+            "op": "any",
+            "operands": [
+              {
+                "op": "eval",
+                "key": "lex_score_1",
+                "gt": 0.9
+              },
+              {
+                "op": "eval",
+                "key": "lex_score_2",
+                "gt": 0.9
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ],
+  "triggers": {
+    "dn": [
+      "task:lex_clf_1",
+      "task:lex_clf_2"
+    ]
+  }
+}
