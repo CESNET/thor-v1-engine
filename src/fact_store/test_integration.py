@@ -3,7 +3,6 @@ import re
 import time
 import unittest
 
-from config import DEFAULT_CONFIG
 from evictor import StaleDomainEvictor
 from exceptions import (
     DomainNotEnlistedError,
@@ -11,8 +10,8 @@ from exceptions import (
     FactOverwriteError,
     ReenlistError,
 )
-from factory import create_adapter
 from metrics import MetricsCollector
+from test_support import create_test_adapter
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
@@ -21,7 +20,8 @@ class TestFactStoreIntegration(unittest.TestCase):
 
     def setUp(self):
         self.metrics = MetricsCollector()
-        self.adapter = create_adapter(DEFAULT_CONFIG, metrics=self.metrics)
+        self.adapter = create_test_adapter(metrics=self.metrics)
+        self.addCleanup(self.adapter.close)
 
     def _wait_until_evicted(self, dn, timeout=2.0):
         deadline = time.time() + timeout
