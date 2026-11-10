@@ -11,18 +11,20 @@ from exceptions import (
     InvalidPathError,
     ReenlistError,
 )
+from dragonfly_adapter import DragonflyFactStoreAdapter
 from metrics import MetricsCollector
-from memory_adapter import MemoryFactStoreAdapter
+from test_support import TEST_URL, create_test_adapter, flush_test_store
 
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
 
-class TestMemoryFactStoreAdapter(unittest.TestCase):
+class TestDragonflyFactStoreAdapter(unittest.TestCase):
 
     def setUp(self):
         self.metrics = MetricsCollector()
-        self.adapter = MemoryFactStoreAdapter(metrics=self.metrics)
+        self.adapter = create_test_adapter(metrics=self.metrics)
+        self.addCleanup(self.adapter.close)
 
     def test_enlist_and_base_facts(self):
         dn = "google.com"
@@ -332,9 +334,11 @@ class TestMemoryFactStoreAdapter(unittest.TestCase):
         self.adapter.evict_domain("ghost.com")
         self.assertEqual(self.metrics.get_value("evictions"), 0)
 
-class FlakyExpiredDomainsAdapter(MemoryFactStoreAdapter):
+class FlakyExpiredDomainsAdapter(DragonflyFactStoreAdapter):
+    """Real adapter whose get_expired_domains fails once, then recovers."""
+
     def __init__(self, metrics=None):
-        super().__init__(metrics=metrics)
+        super().__init__(url=TEST_URL, metrics=metrics)
         self.raised = False
 
     def get_expired_domains(self, current_time: float, ttl: float):
@@ -347,7 +351,8 @@ class FlakyExpiredDomainsAdapter(MemoryFactStoreAdapter):
 class TestStaleDomainEvictor(unittest.TestCase):
     def setUp(self):
         self.metrics = MetricsCollector()
-        self.adapter = MemoryFactStoreAdapter(metrics=self.metrics)
+        self.adapter = create_test_adapter(metrics=self.metrics)
+        self.addCleanup(self.adapter.close)
 
     def _wait_until_evicted(self, dn, timeout=2.0, adapter=None):
         adapter = adapter or self.adapter
@@ -414,6 +419,7 @@ class TestStaleDomainEvictor(unittest.TestCase):
         self.assertEqual(len(evictor_threads()), 1)
 
     def test_evictor_survives_adapter_error(self):
+        flush_test_store()
         adapter = FlakyExpiredDomainsAdapter(metrics=MetricsCollector())
         dn = "flaky.com"
         adapter.enlist_domain(dn, "feed", {}, "now", "v1")
