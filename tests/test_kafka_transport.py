@@ -211,6 +211,40 @@ class KafkaTransportTests(unittest.TestCase):
             self.transport.process_one(Mock())
         self.consumer.poll.assert_called_once()
 
+    def test_invalid_record_is_dead_lettered_and_committed_when_enabled(self) -> None:
+        metadata = self.metadata(partition_count=3)
+        metadata.topics["thor.dlq"] = SimpleNamespace(
+            error=None, partitions={0: object()}
+        )
+        self.producer.list_topics.return_value = metadata
+        transport = KafkaTransport(
+            KafkaTransportConfig(
+                bootstrap_servers="localhost:9092",
+                group_id="thor-tests",
+                service_names=("lex",),
+                dead_letter_topic="thor.dlq",
+            )
+        )
+        message = self.message(result_envelope(), key=b"another-domain.com")
+        message.headers.return_value = []
+        self.consumer.poll.return_value = message
+
+        self.assertTrue(transport.process_one(Mock()))
+
+        call = self.producer.produce.call_args.kwargs
+        self.assertEqual(call["topic"], "thor.dlq")
+        self.assertEqual(json.loads(call["value"])["source"]["offset"], 42)
+        self.consumer.commit.assert_called_once_with(message=message, asynchronous=False)
+
+    def test_record_exposes_stable_broker_idempotency_key(self) -> None:
+        self.transport.start()
+        self.consumer.poll.return_value = self.message(result_envelope())
+        keys: list[str] = []
+
+        self.transport.process_one(lambda record: keys.append(record.idempotency_key))
+
+        self.assertEqual(keys, ["kafka:thor.result.lex:1:42"])
+
     def test_output_delivery_failure_does_not_commit_input(self) -> None:
         self.transport.start()
         self.consumer.poll.return_value = self.message(result_envelope())

@@ -11,6 +11,7 @@ import json
 import logging
 import re
 import time
+from base64 import b64encode
 from collections import OrderedDict, deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -136,6 +137,7 @@ class KafkaTransportConfig:
     poll_timeout_seconds: float = 1.0
     metadata_timeout_seconds: float = 10.0
     delivery_timeout_seconds: float = 30.0
+    dead_letter_topic: str | None = None
     metrics_host: str | None = None
     metrics_port: int = 9100
 
@@ -152,6 +154,8 @@ class KafkaTransportConfig:
             raise ValueError("metrics_host must not be empty when enabled")
         if not 1 <= self.metrics_port <= 65535:
             raise ValueError("metrics_port must be between 1 and 65535")
+        if self.dead_letter_topic is not None and not self.dead_letter_topic.strip():
+            raise ValueError("dead_letter_topic must not be empty when enabled")
         if self.common_options.get("group.protocol", "classic") != "classic" or (
             self.consumer_options.get("group.protocol", "classic") != "classic"
         ):
@@ -160,6 +164,13 @@ class KafkaTransportConfig:
             raise ValueError("service_names must not contain duplicates")
         for service in self.service_names:
             _validate_service_name(service)
+        if self.dead_letter_topic in {
+            ENLIST_TOPIC,
+            FINISH_TOPIC,
+            *(f"{DISPATCH_TOPIC_PREFIX}{service}" for service in self.service_names),
+            *(f"{RESULT_TOPIC_PREFIX}{service}" for service in self.service_names),
+        }:
+            raise ValueError("dead_letter_topic must not be a THOR input or output topic")
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,6 +181,11 @@ class KafkaRecord:
     topic: str
     partition: int
     offset: int
+
+    @property
+    def idempotency_key(self) -> str:
+        """Stable broker identity to store atomically with engine mutations."""
+        return f"kafka:{self.topic}:{self.partition}:{self.offset}"
 
 
 class KafkaTransport:
@@ -234,6 +250,14 @@ class KafkaTransport:
         return (FINISH_TOPIC,) + tuple(
             f"{DISPATCH_TOPIC_PREFIX}{service}" for service in self.config.service_names
         )
+
+    @property
+    def required_topics(self) -> tuple[str, ...]:
+        """Topics which must exist before consuming begins."""
+        topics = self.input_topics + self.output_topics
+        if self.config.dead_letter_topic is not None:
+            topics += (self.config.dead_letter_topic,)
+        return topics
 
     def start(self) -> None:
         """Check topic provisioning and begin consuming the engine inputs."""
@@ -346,6 +370,11 @@ class KafkaTransport:
                 partition=message.partition(),
                 offset=message.offset(),
             )
+        except KafkaContractError as exc:
+            self._dead_letter_invalid_record(message, exc)
+            return True
+
+        try:
             handler_started = time.monotonic()
             terminal_version = (
                 self._terminal_version_for(envelope.domain)
@@ -456,6 +485,81 @@ class KafkaTransport:
                 if remaining <= 0:
                     raise KafkaDeliveryError("Kafka producer queue remained full")
                 self._producer.poll(min(0.1, remaining))
+
+    def _dead_letter_invalid_record(self, message: Message, error: KafkaContractError) -> None:
+        """Publish an invalid input to the DLQ before committing its offset.
+
+        Only validation failures are eligible.  Handler failures may have
+        already changed the engine store, so moving them to a DLQ here could
+        silently lose work unless the handler has its own atomic idempotency
+        transaction.
+        """
+        topic = self.config.dead_letter_topic
+        if topic is None:
+            self._poisoned = True
+            raise error
+        payload = {
+            "source": {
+                "topic": message.topic(),
+                "partition": message.partition(),
+                "offset": message.offset(),
+            },
+            "error": str(error),
+            "key_base64": _base64_or_none(message.key()),
+            "value_base64": _base64_or_none(message.value()),
+            "headers": [
+                {"key": key, "value_base64": _base64_or_none(value)}
+                for key, value in (message.headers() or [])
+            ],
+        }
+        queued_at = time.monotonic()
+        while True:
+            try:
+                self._producer.produce(
+                    topic=topic,
+                    key=message.key(),
+                    value=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
+                    headers=[("thor_dlq", b"validation_error")],
+                    on_delivery=self._on_dead_letter_delivery,
+                )
+                self._producer.poll(0)
+                break
+            except BufferError:
+                remaining = self.config.delivery_timeout_seconds - (time.monotonic() - queued_at)
+                if remaining <= 0:
+                    self._poisoned = True
+                    raise KafkaDeliveryError("Kafka producer queue remained full while writing DLQ")
+                self._producer.poll(min(0.1, remaining))
+        try:
+            self.flush()
+            committed = self._consumer.commit(message=message, asynchronous=False)
+            for partition in committed or ():
+                if partition.error is not None:
+                    raise KafkaException(partition.error)
+            self.metrics.inc(
+                "thor_kafka_events_total",
+                direction="dead_lettered",
+                type="invalid",
+                topic=topic,
+            )
+        except Exception:
+            self._poisoned = True
+            raise
+
+    def _on_dead_letter_delivery(self, error: Any, message: Message) -> None:
+        if error is not None:
+            self._delivery_error_total += 1
+            self._delivery_errors.append(
+                f"{message.topic()}[{message.partition()}]@{message.offset()}: {error}"
+            )
+            self.metrics.inc("thor_kafka_delivery_errors_total", topic=message.topic())
+            return
+        self.metrics.inc(
+            "thor_kafka_events_total",
+            direction="produced",
+            type="dead_letter",
+            topic=message.topic(),
+        )
 
     def _on_delivery(self, error: Any, message: Message, envelope: Envelope) -> None:
         if error is not None:
@@ -634,7 +738,7 @@ class KafkaTransport:
 
     def _validate_topic_partitioning(self) -> None:
         metadata = self._producer.list_topics(timeout=self.config.metadata_timeout_seconds)
-        topics = set(self.input_topics + self.output_topics)
+        topics = set(self.required_topics)
         missing = sorted(topics - set(metadata.topics))
         if missing:
             raise RuntimeError(
@@ -643,6 +747,7 @@ class KafkaTransport:
             )
 
         counts: dict[str, int] = {}
+        affinity_topics = set(self.input_topics + self.output_topics)
         for topic in sorted(topics):
             topic_metadata = metadata.topics[topic]
             if topic_metadata.error is not None:
@@ -650,7 +755,8 @@ class KafkaTransport:
             count = len(topic_metadata.partitions)
             if count < 1:
                 raise RuntimeError(f"Kafka topic {topic} has no partitions")
-            counts[topic] = count
+            if topic in affinity_topics:
+                counts[topic] = count
 
         unique_counts = set(counts.values())
         if len(unique_counts) != 1:
@@ -787,3 +893,7 @@ def _validate_utc_timestamp(value: Any, field_name: str) -> None:
         raise KafkaContractError(f"{field_name} must be an ISO-8601 UTC timestamp") from exc
     if parsed.tzinfo is None or parsed.utcoffset() != timedelta(0):
         raise KafkaContractError(f"{field_name} must be an ISO-8601 UTC timestamp")
+
+
+def _base64_or_none(value: bytes | None) -> str | None:
+    return b64encode(value).decode("ascii") if value is not None else None
