@@ -8,15 +8,18 @@ or finish events through :class:`KafkaTransport`.
 from __future__ import annotations
 
 import json
+import logging
 import re
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
 
 from confluent_kafka import Consumer, KafkaException, Message, Producer
+
+from thor_engine.metrics import MetricsEndpoint, TransportMetrics
 
 
 ENLIST_TOPIC = "thor.enlist"
@@ -31,6 +34,13 @@ _MESSAGE_TYPES = {
     "domain.finish",
 }
 _SERVICE_NAME = re.compile(r"^[A-Za-z0-9._-]+$")
+_CORRELATION_HEADER = "correlation_id"
+_LOGGER = logging.getLogger("thor.audit")
+_MAX_TRACKED_DISPATCHES = 100_000
+_DISPATCH_TRACKING_TTL_SECONDS = 3_600.0
+_MAX_TERMINAL_DOMAINS = 100_000
+_TERMINAL_TTL_SECONDS = 86_400.0
+_MAX_RECORDED_DELIVERY_ERRORS = 1_000
 
 
 class KafkaContractError(ValueError):
@@ -126,6 +136,8 @@ class KafkaTransportConfig:
     poll_timeout_seconds: float = 1.0
     metadata_timeout_seconds: float = 10.0
     delivery_timeout_seconds: float = 30.0
+    metrics_host: str | None = None
+    metrics_port: int = 9100
 
     def __post_init__(self) -> None:
         if not self.bootstrap_servers.strip():
@@ -136,6 +148,10 @@ class KafkaTransportConfig:
             raise ValueError("poll_timeout_seconds must be positive")
         if self.metadata_timeout_seconds <= 0 or self.delivery_timeout_seconds <= 0:
             raise ValueError("Kafka timeouts must be positive")
+        if self.metrics_host is not None and not self.metrics_host.strip():
+            raise ValueError("metrics_host must not be empty when enabled")
+        if not 1 <= self.metrics_port <= 65535:
+            raise ValueError("metrics_port must be between 1 and 65535")
         if self.common_options.get("group.protocol", "classic") != "classic" or (
             self.consumer_options.get("group.protocol", "classic") != "classic"
         ):
@@ -194,7 +210,15 @@ class KafkaTransport:
                 "partition.assignment.strategy": "range",
             }
         )
-        self._delivery_errors: deque[str] = deque()
+        # Keep callback error detail bounded during large producer fan-outs.
+        self._delivery_errors: deque[str] = deque(maxlen=_MAX_RECORDED_DELIVERY_ERRORS)
+        self._delivery_error_total = 0
+        self.metrics = TransportMetrics()
+        self._metrics_endpoint: MetricsEndpoint | None = None
+        self._dispatch_started: OrderedDict[tuple[str, str], float] = OrderedDict()
+        self._active_domain_versions: dict[str, str] = {}
+        self._terminal_domain_versions: OrderedDict[str, tuple[str, float]] = OrderedDict()
+        self._active_version_counts: dict[str, int] = {}
         self._started = False
         self._closed = False
         self._poisoned = False
@@ -217,6 +241,11 @@ class KafkaTransport:
         if self._started:
             return
         self._validate_topic_partitioning()
+        if self.config.metrics_host is not None:
+            self._metrics_endpoint = MetricsEndpoint(
+                self.metrics, self.config.metrics_host, self.config.metrics_port
+            )
+            self._metrics_endpoint.start()
         self._consumer.subscribe(list(self.input_topics))
         self._started = True
 
@@ -232,6 +261,46 @@ class KafkaTransport:
         if envelope.type != "domain.finish":
             raise KafkaContractError("publish_finish requires domain.finish")
         self._publish(FINISH_TOPIC, envelope)
+
+    def track_domain_flow(self, domain: str, flow_version: str) -> None:
+        """Track an enlisted domain's pinned flow version for drain metrics.
+
+        Call this when the engine assigns the active flow version to a domain.
+        Dispatches also register their version automatically.
+        """
+        if not domain or not flow_version:
+            raise ValueError("domain and flow_version must not be empty")
+        self._set_active_flow(domain, flow_version)
+
+    def record_late_result_drop(
+        self, envelope: Envelope, *, flow_version: str | None = None
+    ) -> None:
+        """Count and audit a service result dropped by the engine after halt.
+
+        The engine owns terminal-state decisions and must call this at the
+        point where it drops a late result.
+        """
+        if envelope.type != "service.result":
+            raise KafkaContractError("late-result drops must be service.result messages")
+        version = flow_version or self._active_domain_versions.get(envelope.domain, "unknown")
+        self.metrics.inc(
+            "thor_late_results_dropped_total",
+            flow_version=version,
+        )
+        _LOGGER.warning(
+            json.dumps(
+                {
+                    "event": "late_result_dropped",
+                    "domain": envelope.domain,
+                    "node_id": envelope.data["node_id"],
+                    "service": envelope.data["service"],
+                    "correlation_id": envelope.correlation_id,
+                    "flow_version": version,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+        )
 
     def process_one(self, handler: Callable[[KafkaRecord], None]) -> bool:
         """Process one input record; return False if the poll timed out.
@@ -252,6 +321,7 @@ class KafkaTransport:
 
         try:
             envelope = Envelope.from_json_bytes(message.value())
+            self._validate_correlation_header(message, envelope)
             key = message.key()
             if key is None:
                 raise KafkaContractError("Kafka record key is required")
@@ -276,12 +346,34 @@ class KafkaTransport:
                 partition=message.partition(),
                 offset=message.offset(),
             )
-            handler(record)
+            handler_started = time.monotonic()
+            terminal_version = (
+                self._terminal_version_for(envelope.domain)
+                if envelope.type == "service.result"
+                else None
+            )
+            if terminal_version is not None:
+                self.record_late_result_drop(envelope, flow_version=terminal_version)
+            else:
+                handler(record)
             self.flush()
             committed = self._consumer.commit(message=message, asynchronous=False)
             for partition in committed or ():
                 if partition.error is not None:
                     raise KafkaException(partition.error)
+            self.metrics.inc(
+                "thor_kafka_events_total",
+                direction="consumed",
+                type=envelope.type,
+                topic=message.topic(),
+            )
+            self.metrics.observe(
+                "thor_event_processing_seconds",
+                time.monotonic() - handler_started,
+                type=envelope.type,
+            )
+            if envelope.type == "service.result":
+                self._record_node_latency(envelope)
             return True
         except Exception:
             # Do not let a caller continue to a later offset in this partition:
@@ -300,11 +392,20 @@ class KafkaTransport:
         """Wait for queued outputs and raise if any delivery failed."""
         pending = self._producer.flush(self.config.delivery_timeout_seconds)
         errors = list(self._delivery_errors)
+        error_total = self._delivery_error_total
         self._delivery_errors.clear()
-        if pending:
-            raise KafkaDeliveryError(f"{pending} Kafka output record(s) remain undelivered")
-        if errors:
-            raise KafkaDeliveryError("Kafka output delivery failed: " + "; ".join(errors))
+        self._delivery_error_total = 0
+        if pending or error_total:
+            details = []
+            if pending:
+                details.append(f"{pending} output record(s) remain undelivered")
+            if error_total:
+                omitted = error_total - len(errors)
+                detail = "; ".join(errors)
+                if omitted:
+                    detail += f"; {omitted} additional delivery error(s) omitted"
+                details.append(f"{error_total} delivery error(s): {detail}")
+            raise KafkaDeliveryError("Kafka output delivery failed: " + "; ".join(details))
 
     def close(self) -> None:
         if self._closed:
@@ -317,6 +418,9 @@ class KafkaTransport:
         try:
             self._consumer.close()
         finally:
+            if self._metrics_endpoint is not None:
+                self._metrics_endpoint.close()
+                self._metrics_endpoint = None
             self._closed = True
         if delivery_error is not None:
             raise delivery_error
@@ -340,7 +444,10 @@ class KafkaTransport:
                     topic=topic,
                     key=envelope.domain.encode("utf-8"),
                     value=envelope.to_json_bytes(),
-                    on_delivery=self._on_delivery,
+                    headers=[(_CORRELATION_HEADER, envelope.correlation_id.encode("utf-8"))],
+                    on_delivery=lambda error, message: self._on_delivery(
+                        error, message, envelope
+                    ),
                 )
                 self._producer.poll(0)
                 return
@@ -350,11 +457,170 @@ class KafkaTransport:
                     raise KafkaDeliveryError("Kafka producer queue remained full")
                 self._producer.poll(min(0.1, remaining))
 
-    def _on_delivery(self, error: Any, message: Message) -> None:
+    def _on_delivery(self, error: Any, message: Message, envelope: Envelope) -> None:
         if error is not None:
+            self._delivery_error_total += 1
             self._delivery_errors.append(
                 f"{message.topic()}[{message.partition()}]@{message.offset()}: {error}"
             )
+            self.metrics.inc(
+                "thor_kafka_delivery_errors_total", topic=message.topic()
+            )
+            if envelope.type == "service.dispatch":
+                self._dispatch_started.pop(
+                    (envelope.domain, envelope.data["node_id"]), None
+                )
+            return
+
+        self.metrics.inc(
+            "thor_kafka_events_total",
+            direction="produced",
+            type=envelope.type,
+            topic=message.topic(),
+        )
+        if envelope.type == "service.dispatch":
+            self._remember_dispatch(envelope)
+            self._set_active_flow(envelope.domain, envelope.data["flow_version"])
+        elif envelope.type == "domain.finish":
+            self._record_verdict(envelope)
+            self._remove_active_flow(envelope.domain)
+
+    def _validate_correlation_header(self, message: Message, envelope: Envelope) -> None:
+        headers = message.headers() or []
+        if not isinstance(headers, (list, tuple)):
+            headers = []
+        values = [value for key, value in headers if key == _CORRELATION_HEADER]
+        if len(values) > 1:
+            raise KafkaContractError("Kafka record has duplicate correlation_id headers")
+        if not values:
+            # Older services in the orchestrator branch only propagate the
+            # envelope field. Accept that wire format while measuring rollout.
+            self.metrics.inc(
+                "thor_correlation_headers_missing_total", type=envelope.type
+            )
+            return
+        try:
+            header_id = values[0].decode("utf-8") if values[0] is not None else None
+        except UnicodeDecodeError as exc:
+            raise KafkaContractError("correlation_id header must be UTF-8") from exc
+        if header_id != envelope.correlation_id:
+            raise KafkaContractError(
+                "Kafka correlation_id header does not match envelope correlation_id"
+            )
+
+    def _record_node_latency(self, envelope: Envelope) -> None:
+        self._expire_dispatches(time.monotonic())
+        key = (envelope.domain, envelope.data["node_id"])
+        started = self._dispatch_started.pop(key, None)
+        if started is None:
+            return
+        self.metrics.observe(
+            "thor_node_latency_seconds",
+            time.monotonic() - started,
+            service=envelope.data["service"],
+        )
+
+    def _set_active_flow(self, domain: str, flow_version: str) -> None:
+        previous = self._active_domain_versions.get(domain)
+        if previous == flow_version:
+            return
+        if previous is not None:
+            self._active_version_counts[previous] -= 1
+            if self._active_version_counts[previous] == 0:
+                self._active_version_counts.pop(previous)
+            self.metrics.set_gauge(
+                "thor_domains_active",
+                self._active_version_counts.get(previous, 0),
+                flow_version=previous,
+            )
+        self._active_domain_versions[domain] = flow_version
+        self._terminal_domain_versions.pop(domain, None)
+        self._active_version_counts[flow_version] = (
+            self._active_version_counts.get(flow_version, 0) + 1
+        )
+        self.metrics.set_gauge(
+            "thor_domains_active",
+            self._active_version_counts[flow_version],
+            flow_version=flow_version,
+        )
+
+    def _remove_active_flow(self, domain: str) -> None:
+        previous = self._active_domain_versions.pop(domain, None)
+        if previous is not None:
+            self._active_version_counts[previous] -= 1
+            if self._active_version_counts[previous] == 0:
+                self._active_version_counts.pop(previous)
+            self.metrics.set_gauge(
+                "thor_domains_active",
+                self._active_version_counts.get(previous, 0),
+                flow_version=previous,
+            )
+
+    def _record_verdict(self, envelope: Envelope) -> None:
+        data = envelope.data
+        gate_id = data.get("verdict_gate")
+        verdict = data.get("verdict")
+        case = data.get("case", verdict)
+        flow_version = data.get("flow_version", "unknown")
+        state = data.get("state", "unknown")
+        self._remember_terminal(envelope.domain, flow_version)
+        audit = {
+            "event": "domain_verdict",
+            "domain": envelope.domain,
+            "correlation_id": envelope.correlation_id,
+            "gate_id": gate_id,
+            "case": case,
+            "verdict": verdict,
+            "state": state,
+            "flow_version": flow_version,
+        }
+        _LOGGER.info(json.dumps(audit, sort_keys=True, separators=(",", ":")))
+        self.metrics.inc(
+            "thor_verdicts_total",
+            state=state,
+            verdict=verdict if verdict is not None else "none",
+            gate_id=gate_id if gate_id is not None else "none",
+            flow_version=flow_version,
+        )
+
+    def _remember_dispatch(self, envelope: Envelope) -> None:
+        now = time.monotonic()
+        self._expire_dispatches(now)
+        key = (envelope.domain, envelope.data["node_id"])
+        self._dispatch_started[key] = now
+        self._dispatch_started.move_to_end(key)
+        while len(self._dispatch_started) > _MAX_TRACKED_DISPATCHES:
+            self._dispatch_started.popitem(last=False)
+
+    def _expire_dispatches(self, now: float) -> None:
+        cutoff = now - _DISPATCH_TRACKING_TTL_SECONDS
+        while self._dispatch_started:
+            _key, started = next(iter(self._dispatch_started.items()))
+            if started >= cutoff:
+                break
+            self._dispatch_started.popitem(last=False)
+
+    def _remember_terminal(self, domain: str, flow_version: str) -> None:
+        now = time.monotonic()
+        self._expire_terminal_domains(now)
+        self._terminal_domain_versions[domain] = (flow_version, now)
+        self._terminal_domain_versions.move_to_end(domain)
+        while len(self._terminal_domain_versions) > _MAX_TERMINAL_DOMAINS:
+            self._terminal_domain_versions.popitem(last=False)
+
+    def _terminal_version_for(self, domain: str) -> str | None:
+        now = time.monotonic()
+        self._expire_terminal_domains(now)
+        entry = self._terminal_domain_versions.get(domain)
+        return entry[0] if entry is not None else None
+
+    def _expire_terminal_domains(self, now: float) -> None:
+        cutoff = now - _TERMINAL_TTL_SECONDS
+        while self._terminal_domain_versions:
+            _domain, (_version, finished_at) = next(iter(self._terminal_domain_versions.items()))
+            if finished_at >= cutoff:
+                break
+            self._terminal_domain_versions.popitem(last=False)
 
     def _input_topic_for(self, envelope: Envelope) -> str:
         if envelope.type == "domain.enlist":
