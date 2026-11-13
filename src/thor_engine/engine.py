@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from thor_engine.flow import Flow, FlowRegistry
+from thor_engine.flow import FlowDirectory, FlowRegistry
 from thor_engine.kafka_transport import KafkaTransport, KafkaTransportConfig
 from thor_engine.scheduler import DEFAULT_MAX_DISPATCH_BYTES, Scheduler
 from thor_engine.store import DragonflyFactStoreAdapter, StaleDomainEvictor
@@ -20,7 +20,7 @@ log = logging.getLogger(__name__)
 
 @dataclass(frozen=True, slots=True)
 class EngineConfig:
-    flow_paths: tuple[Path, ...]
+    flows_dir: Path
     bootstrap_servers: str
     group_id: str
     store_url: str
@@ -30,6 +30,7 @@ class EngineConfig:
     metrics_port: int = 9100
     evict_after_seconds: float = 86_400.0
     max_dispatch_bytes: int = DEFAULT_MAX_DISPATCH_BYTES
+    flows_refresh_seconds: float = 10.0
 
 
 class Engine:
@@ -50,7 +51,7 @@ class Engine:
 
     @classmethod
     def from_config(cls, config: EngineConfig) -> Engine:
-        flows = FlowRegistry.of(Flow.load(path) for path in config.flow_paths)
+        flows = FlowDirectory(config.flows_dir, refresh_seconds=config.flows_refresh_seconds)
         store = DragonflyFactStoreAdapter(url=config.store_url)
         transport = KafkaTransport(
             KafkaTransportConfig(
@@ -92,9 +93,3 @@ class Engine:
 
     def stop(self) -> None:
         self._stop.set()
-
-    def deploy(self, path: Path) -> Flow:
-        flow = Flow.load(path)
-        self.flows.deploy(flow)
-        log.info("deployed flow %s from %s", flow.version, path)
-        return flow

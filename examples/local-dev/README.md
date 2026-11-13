@@ -11,7 +11,7 @@ docker compose up -d --wait
 python scripts/provision_kafka_topics.py --partitions 3 \
     --flow examples/local-dev/flow.json --dead-letter-topic thor.dlq
 
-thor-engine examples/local-dev/flow.json --dead-letter-topic thor.dlq
+thor-engine examples/local-dev --dead-letter-topic thor.dlq
 python examples/kafka/mock_service.py examples/local-dev/flow.json \
     --fact lex_score_1=0.95 --fact lex_score_2=0.25
 python examples/kafka/enlist.py suspicious-login.com
@@ -25,6 +25,26 @@ docker exec thor-dragonfly redis-cli GET thor:domain:suspicious-login.com
 docker exec thor-kafka /opt/kafka/bin/kafka-console-consumer.sh \
     --bootstrap-server localhost:9092 --topic thor.finish --from-beginning
 ```
+
+## Deploying a flow
+
+The engine takes a directory of compiled artifacts, and every engine instance
+should read the same one (a shared volume or a ConfigMap). To deploy, add the
+new artifact and point `current.json` at it:
+
+```sh
+cp flow.json /srv/thor/flows/<version>.json
+ln -sfn <version>.json /srv/thor/flows/current.json
+```
+
+Instances notice the change within `--flows-refresh` seconds (10 by default).
+New domains pin to the current flow; running domains finish on the version
+they started with, so keep an old artifact until its domains are done. If a
+domain's version is missing, the engine stops instead of losing its results
+and continues once the artifact is back. A directory with a single artifact
+needs no `current.json`.
+
+## Notes
 
 The engine refuses to start unless every topic exists with the same
 partition count. `thor-engine --help` lists the settings; each one can also

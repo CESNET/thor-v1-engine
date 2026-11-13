@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import copy
+import json
+import os
+import tempfile
 import unittest
 from pathlib import Path
 
-from thor_engine.flow import Flow, FlowError, FlowRegistry
+from thor_engine.flow import Flow, FlowDirectory, FlowError, FlowRegistry
 
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
@@ -121,6 +124,91 @@ class FlowRegistryTests(unittest.TestCase):
             registry.deploy(Flow.from_artifact(artifact("v2", collector="whois")))
 
         self.assertEqual(registry.current.version, "v1")
+
+    def test_same_version_with_different_content_is_refused(self) -> None:
+        registry = FlowRegistry.of([Flow.from_artifact(artifact("v1"))])
+        changed = copy.deepcopy(artifact("v1"))
+        changed["nodes"][0]["produces"].append("cname")
+
+        with self.assertRaisesRegex(FlowError, "different content"):
+            registry.deploy(Flow.from_artifact(changed))
+
+
+class FlowDirectoryTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.path = Path(temporary.name)
+        self.now = 0.0
+
+    def write(self, name: str, content: dict | str) -> None:
+        text = content if isinstance(content, str) else json.dumps(content)
+        (self.path / name).write_text(text)
+
+    def open(self) -> FlowDirectory:
+        return FlowDirectory(self.path, refresh_seconds=10, clock=lambda: self.now)
+
+    def test_a_single_artifact_is_current(self) -> None:
+        self.write("v1.json", artifact("v1"))
+
+        flows = self.open()
+
+        self.assertEqual(flows.current.version, "v1")
+        self.assertEqual(flows.services, {"dns", "dns_clf", "report"})
+
+    def test_several_artifacts_need_current_json(self) -> None:
+        self.write("v1.json", artifact("v1"))
+        self.write("v2.json", artifact("v2"))
+
+        with self.assertRaisesRegex(FlowError, "current.json"):
+            self.open()
+
+        os.symlink(self.path / "v1.json", self.path / "current.json")
+        self.assertEqual(self.open().current.version, "v1")
+
+    def test_deploy_is_picked_up_on_the_next_refresh(self) -> None:
+        self.write("v1.json", artifact("v1"))
+        flows = self.open()
+
+        self.write("v2.json", artifact("v2"))
+        self.write("current.json", artifact("v2"))
+        self.assertEqual(flows.current.version, "v1")
+
+        self.now = 10.0
+        self.assertEqual(flows.current.version, "v2")
+        self.assertIsNotNone(flows.get("v1"))
+
+    def test_unknown_version_triggers_an_immediate_reload(self) -> None:
+        self.write("v1.json", artifact("v1"))
+        flows = self.open()
+        self.write("v2.json", artifact("v2"))
+
+        self.assertEqual(flows.get("v2").version, "v2")
+        self.assertIsNone(flows.get("v3"))
+        self.assertEqual(flows.current.version, "v1")
+
+    def test_bad_artifacts_at_runtime_are_skipped(self) -> None:
+        self.write("v1.json", artifact("v1"))
+        flows = self.open()
+        changed = copy.deepcopy(artifact("v1"))
+        changed["nodes"][0]["produces"].append("cname")
+        self.write("broken.json", "{")
+        self.write("conflict.json", changed)
+        self.write("current.json", artifact("v2", collector="whois"))
+        self.now = 10.0
+
+        with self.assertLogs("thor_engine.flow", "ERROR") as logs:
+            self.assertEqual(flows.current.version, "v1")
+
+        self.assertEqual(len(logs.output), 3)
+        self.assertIsNone(flows.get("v2"))
+
+    def test_startup_fails_fast_on_a_bad_artifact(self) -> None:
+        self.write("v1.json", artifact("v1"))
+        self.write("broken.json", "{")
+
+        with self.assertRaisesRegex(FlowError, "broken.json"):
+            self.open()
 
 
 if __name__ == "__main__":

@@ -60,8 +60,12 @@ class Outputs(Protocol):
     def record_late_result_drop(self, envelope: Envelope, *, flow_version: str | None = None) -> None: ...
 
 
-class _UnknownFlowVersion(Exception):
-    pass
+class UnknownFlowVersion(LookupError):
+    """A domain is pinned to a flow version the engine cannot find.
+
+    Raised rather than dropping the record: the offset stays uncommitted and
+    processing resumes once the artifact is back in the flow directory.
+    """
 
 
 class Scheduler:
@@ -94,7 +98,10 @@ class Scheduler:
         def apply(doc: dict) -> bool:
             flow = self._flows.get(doc["flow_version"])
             if flow is None:
-                raise _UnknownFlowVersion(doc["flow_version"])
+                raise UnknownFlowVersion(
+                    f"{envelope.domain} is pinned to flow {doc['flow_version']}, which is not in the "
+                    "flow directory; restore the artifact to let the engine continue"
+                )
             step = _Step(flow, doc, record, now, self._max_dispatch_bytes)
             steps[:] = [step]
             return step.run()
@@ -103,9 +110,6 @@ class Scheduler:
             doc = self._store.apply_document_update(envelope.domain, apply)
         except DomainNotEnlistedError:
             log.warning("dropping %s for %s: domain is not enlisted", _describe(envelope), envelope.domain)
-            return
-        except _UnknownFlowVersion as exc:
-            log.error("dropping %s for %s: flow version %s is not loaded", _describe(envelope), envelope.domain, exc)
             return
         self._emit(steps[0], doc)
 

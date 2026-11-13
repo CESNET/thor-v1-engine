@@ -4,7 +4,7 @@ import unittest
 
 from engine_support import MemoryStore, Records, RecordingOutputs, artifact, gate, staged_flow, task
 from thor_engine.flow import Flow, FlowRegistry
-from thor_engine.scheduler import Scheduler
+from thor_engine.scheduler import Scheduler, UnknownFlowVersion
 
 
 NOW = "2026-08-19T09:30:05Z"
@@ -176,6 +176,16 @@ class ResultTests(SchedulerTestCase):
 
         self.assertEqual(self.store.documents, {})
         self.assertEqual(self.outputs.dispatches, [])
+
+    def test_result_for_a_domain_pinned_to_a_missing_flow_stops_processing(self) -> None:
+        self.handle(self.records.enlist())
+        document = self.store.document("example.com")
+        other = Scheduler(FlowRegistry.of([Flow.from_artifact(staged_flow("v2"))]), self.store, self.outputs)
+
+        with self.assertRaisesRegex(UnknownFlowVersion, "pinned to flow v1"):
+            other.handle(self.records.result("dns", {"a_records": []}))
+
+        self.assertEqual(self.store.document("example.com"), document)
 
     def test_domains_finish_on_the_version_they_were_enlisted_with(self) -> None:
         self.handle(self.records.enlist())

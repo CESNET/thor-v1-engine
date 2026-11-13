@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
-import threading
-from collections.abc import Iterable, Mapping
+import logging
+import time
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from itertools import chain
 from pathlib import Path
@@ -13,8 +15,10 @@ from typing import Any
 from thor_engine.conditions import ConditionError, validate
 
 
+log = logging.getLogger(__name__)
+
 ARTIFACT_SCHEMA_VERSION = 1
-BASE_FACTS = frozenset({"dn", "origin", "args", "enlisted_at", "flow_version"})
+CURRENT_FILE = "current.json"
 
 
 class FlowError(ValueError):
@@ -101,6 +105,7 @@ class Flow:
     """
 
     version: str
+    digest: str
     nodes: Mapping[str, Node]
     _fact_waiters: Mapping[str, tuple[str, ...]]
     _settle_waiters: Mapping[str, tuple[str, ...]]
@@ -152,6 +157,7 @@ class Flow:
         }
         return cls(
             version=version,
+            digest=hashlib.sha256(json.dumps(artifact, sort_keys=True).encode()).hexdigest(),
             nodes=nodes,
             _fact_waiters=fact_waiters,
             _settle_waiters=_group(
@@ -199,7 +205,7 @@ def _group(pairs: Iterable[tuple[str, str]]) -> dict[str, tuple[str, ...]]:
 
 
 class FlowRegistry:
-    """Deployed flow versions.
+    """Loaded flow versions.
 
     Newly enlisted domains pin to the current version. Older versions stay
     loaded so in-flight domains finish on the version they started with. The
@@ -211,7 +217,6 @@ class FlowRegistry:
         self.services = frozenset(services)
         self._flows: dict[str, Flow] = {}
         self._current: Flow | None = None
-        self._lock = threading.Lock()
 
     @classmethod
     def of(cls, flows: Iterable[Flow]) -> FlowRegistry:
@@ -224,27 +229,134 @@ class FlowRegistry:
             registry.deploy(flow)
         return registry
 
-    def deploy(self, flow: Flow) -> None:
+    def add(self, flow: Flow) -> None:
+        """Make a version available without making it current."""
         unknown = flow.services - self.services
         if unknown:
             raise FlowError(
-                "flow uses services the engine is not subscribed to (restart the engine with it): "
-                + ", ".join(sorted(unknown))
+                f"flow {flow.version} uses services the engine is not subscribed to "
+                "(restart the engine to pick them up): " + ", ".join(sorted(unknown))
             )
-        with self._lock:
-            self._current = self._flows.setdefault(flow.version, flow)
+        loaded = self._flows.setdefault(flow.version, flow)
+        if loaded.digest != flow.digest:
+            raise FlowError(f"flow version {flow.version} is already loaded with different content")
+
+    def activate(self, version: str) -> None:
+        if version not in self._flows:
+            raise FlowError(f"flow version {version} is not loaded")
+        self._current = self._flows[version]
+
+    def deploy(self, flow: Flow) -> None:
+        self.add(flow)
+        self.activate(flow.version)
 
     @property
     def current(self) -> Flow:
-        with self._lock:
-            if self._current is None:
-                raise LookupError("no flow is deployed")
-            return self._current
+        if self._current is None:
+            raise LookupError("no flow is deployed")
+        return self._current
 
     def get(self, version: str) -> Flow | None:
-        with self._lock:
-            return self._flows.get(version)
+        return self._flows.get(version)
 
     def versions(self) -> list[str]:
-        with self._lock:
-            return list(self._flows)
+        return list(self._flows)
+
+
+class FlowDirectory(FlowRegistry):
+    """Registry that follows a directory of compiled artifacts.
+
+    All engine instances read the same directory, so deploying is a file
+    change rather than a command sent to one process: add the new artifact and
+    point ``current.json`` at it (symlink or copy). Keep the older artifacts
+    while domains pinned to them are running; a restarted engine can only
+    finish those domains if their artifact is still there. With a single
+    artifact, ``current.json`` is optional.
+    """
+
+    def __init__(
+        self,
+        path: Path,
+        *,
+        refresh_seconds: float = 10.0,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.path = path
+        self._refresh_seconds = refresh_seconds
+        self._clock = clock
+        self._files: dict[Path, tuple[tuple[int, int, int], str | None]] = {}
+        flows = [flow for _path, flow in self._changed_files(strict=True)]
+        if not flows:
+            raise FlowError(f"no flow artifacts in {path}")
+        super().__init__(chain.from_iterable(flow.services for flow in flows))
+        for flow in flows:
+            self.add(flow)
+        self._follow_current(strict=True)
+        self._refreshed_at = clock()
+
+    @property
+    def current(self) -> Flow:
+        if self._clock() - self._refreshed_at >= self._refresh_seconds:
+            self.refresh()
+        return super().current
+
+    def get(self, version: str) -> Flow | None:
+        flow = super().get(version)
+        if flow is None:
+            self.refresh()
+            flow = super().get(version)
+        return flow
+
+    def refresh(self) -> None:
+        """Pick up new or changed artifacts and follow ``current.json``.
+
+        A bad artifact is logged and skipped; the engine keeps running on
+        what it already has.
+        """
+        for path, flow in self._changed_files(strict=False):
+            try:
+                self.add(flow)
+            except FlowError as exc:
+                log.error("ignoring %s: %s", path, exc)
+                self._files[path] = (self._files[path][0], None)
+        self._follow_current(strict=False)
+        self._refreshed_at = self._clock()
+
+    def _changed_files(self, strict: bool) -> list[tuple[Path, Flow]]:
+        changed = []
+        present = set()
+        for path in sorted(self.path.glob("*.json")):
+            present.add(path)
+            try:
+                stat = path.stat()
+                signature = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
+                if path in self._files and self._files[path][0] == signature:
+                    continue
+                self._files[path] = (signature, None)
+                flow = Flow.load(path)
+            except (OSError, FlowError) as exc:
+                if strict:
+                    raise FlowError(f"{path}: {exc}") from exc
+                log.error("ignoring %s: %s", path, exc)
+                continue
+            self._files[path] = (signature, flow.version)
+            changed.append((path, flow))
+        for gone in self._files.keys() - present:
+            del self._files[gone]
+        return changed
+
+    def _follow_current(self, strict: bool) -> None:
+        pointer = self._files.get(self.path / CURRENT_FILE)
+        if pointer is not None:
+            version = pointer[1]
+        elif len(self._flows) == 1:
+            version = next(iter(self._flows))
+        else:
+            version = None
+        if version is None:
+            if strict:
+                raise FlowError(f"{self.path}: cannot tell which flow is current; point {CURRENT_FILE} at it")
+            return
+        if self._current is None or self._current.version != version:
+            self.activate(version)
+            log.info("flow %s is now current", version)
