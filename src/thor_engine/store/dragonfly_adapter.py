@@ -6,15 +6,15 @@ from typing import Any, Callable, List, Optional, Union
 import redis
 from redis.exceptions import WatchError
 
-from adapter import FactStoreAdapter
-from exceptions import (
+from .adapter import FactStoreAdapter
+from .exceptions import (
     DomainNotEnlistedError,
     FactOverwriteError,
     FactStoreError,
     ReenlistError,
 )
-from metrics import MetricsCollector
-from path_helper import get_by_path, set_by_path
+from .metrics import MetricsCollector
+from .path_helper import get_by_path, set_by_path
 
 logger = logging.getLogger("thor_store.dragonfly_adapter")
 

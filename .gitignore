@@ -21,3 +21,11 @@ dist/
 .coverage
 .coverage.*
 htmlcov/
+
+# Dragonfly / Redis snapshots
+*.dfs
+*.rdb
+
+# Local tooling
+.idea/
+.claude/

@@ -1,9 +1,9 @@
 from abc import ABC, abstractmethod
 from typing import Any, List, Optional, Union
-from metrics import MetricsCollector
+from .metrics import MetricsCollector
 import logging
-from exceptions import FactOverwriteError
-from path_helper import set_by_path
+from .exceptions import FactOverwriteError
+from .path_helper import set_by_path
 
 logger = logging.getLogger("thor_store.adapter")
 

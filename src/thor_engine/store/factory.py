@@ -1,8 +1,8 @@
 from typing import Optional
 
-from adapter import FactStoreAdapter
-from config import DEFAULT_CONFIG
-from metrics import MetricsCollector
+from .adapter import FactStoreAdapter
+from .config import DEFAULT_CONFIG
+from .metrics import MetricsCollector
 
 
 def create_adapter(config: Optional[dict] = None, metrics: Optional[MetricsCollector] = None) -> FactStoreAdapter:
@@ -16,7 +16,7 @@ def create_adapter(config: Optional[dict] = None, metrics: Optional[MetricsColle
         raise ValueError(f"config['backend'] must be a string, got {type(backend).__name__}")
 
     if backend == "dragonfly":
-        from dragonfly_adapter import DragonflyFactStoreAdapter
+        from .dragonfly_adapter import DragonflyFactStoreAdapter
         url = config.get("url", DEFAULT_CONFIG["url"])
         if not isinstance(url, str):
             raise ValueError(f"config['url'] must be a string, got {type(url).__name__}")

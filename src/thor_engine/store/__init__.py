@@ -1,4 +1,4 @@
-from exceptions import (
+from .exceptions import (
     FactStoreError,
     FactOverwriteError,
     FactNotFoundError,
@@ -6,12 +6,12 @@ from exceptions import (
     DomainNotEnlistedError,
     ReenlistError,
 )
-from metrics import MetricsCollector
-from adapter import FactStoreAdapter
-from dragonfly_adapter import DragonflyFactStoreAdapter
-from evictor import StaleDomainEvictor
-from factory import create_adapter
-from config import DEFAULT_CONFIG
+from .metrics import MetricsCollector
+from .adapter import FactStoreAdapter
+from .dragonfly_adapter import DragonflyFactStoreAdapter
+from .evictor import StaleDomainEvictor
+from .factory import create_adapter
+from .config import DEFAULT_CONFIG
 
 __all__ = [
     'FactStoreError',

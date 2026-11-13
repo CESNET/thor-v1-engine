@@ -2,7 +2,7 @@ import time
 import logging
 import threading
 from typing import Optional
-from adapter import FactStoreAdapter
+from .adapter import FactStoreAdapter
 
 logger = logging.getLogger("thor_store.evictor")
 

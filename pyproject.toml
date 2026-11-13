@@ -5,9 +5,12 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "thor-v1-engine"
 version = "0.1.0"
-description = "Kafka transport layer for the THOR V1 orchestration engine"
-requires-python = ">=3.11"
-dependencies = ["confluent-kafka>=2.3,<3"]
+description = "THOR V1 orchestration engine"
+requires-python = ">=3.12"
+dependencies = [
+    "confluent-kafka>=2.3,<3",
+    "redis>=5,<9",
+]
 
 [tool.setuptools.packages.find]
 where = ["src"]

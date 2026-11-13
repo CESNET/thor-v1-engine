@@ -7,12 +7,14 @@ the sole writer.
 ## Requirements
 
 - Docker
-- Python 3.12+ and the `redis` client (via Poetry, or the local `.venv`)
+- Python 3.12+ with the project installed (`pip install -e .` from the repo root)
 
 ## Start the store
 
+From the repository root:
+
 ```bash
-docker compose up -d --wait
+docker compose up -d --wait dragonfly
 ```
 
 - Image pinned to `docker.dragonflydb.io/dragonflydb/dragonfly:v2.1.0`, port
@@ -37,31 +39,14 @@ give Dragonfly a `--dbfilename` plus `--snapshot_cron`.
 
 ## Running the tests
 
-The suite runs against the live Dragonfly on a dedicated test database —
-`redis://localhost:6379/1` — flushed
-before every test, so it never touches data on DB 0. Start Dragonfly first.
-
-Full suite (25 tests), from this directory:
-
-```bash
-./.venv/bin/python -m unittest
-./.venv/bin/python -m unittest -v
-```
-
-To run plain `python3 -m unittest ...` instead, activate the venv first —
-`python3` otherwise means Ubuntu's system interpreter, which does not have
-`redis` installed (and pip refuses system-wide installs on it):
+The store tests run against the live Dragonfly on a dedicated test database,
+`redis://localhost:6379/1` (override with `THOR_TEST_STORE_URL`), flushed
+before every test, so they never touch data on DB 0. Without a reachable
+Dragonfly they are skipped. From the repository root:
 
 ```bash
-source .venv/bin/activate
-python3 -m unittest test_integration -v
-```
-
-By file:
-
-```bash
-./.venv/bin/python -m unittest test_store -v          # 20 unit tests
-./.venv/bin/python -m unittest test_integration -v    # 5 integration scenarios
+python -m unittest discover -s tests -v                        # whole suite
+python -m unittest discover -s tests -p 'test_store*.py' -v    # store only
 ```
 
 ### Expected log noise
@@ -73,10 +58,3 @@ following are expected and indicate the corresponding test passed:
 - `WARNING` `Duplicate fact dropped: ...` — immutability guard
 - `WARNING` `Evict refused: domain ... is 'running' ...` — eviction refuses non-terminal domains
 - `ERROR` `Error in StaleDomainEvictor: simulated store failure`  — evictor resilience test
-
-### Poetry virtualenv
-
-```bash
-poetry install --no-root
-poetry run python -m unittest
-```

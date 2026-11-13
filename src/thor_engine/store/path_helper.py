@@ -1,5 +1,5 @@
 from typing import Any, Union
-from exceptions import FactOverwriteError, FactNotFoundError, InvalidPathError
+from .exceptions import FactOverwriteError, FactNotFoundError, InvalidPathError
 
 def get_by_path(data: Union[dict, list], path: str) -> Any:
     if not path:

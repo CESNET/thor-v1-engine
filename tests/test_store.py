@@ -3,17 +3,17 @@ import threading
 import time
 import unittest
 
-from evictor import StaleDomainEvictor
-from exceptions import (
+from thor_engine.store.evictor import StaleDomainEvictor
+from thor_engine.store.exceptions import (
     DomainNotEnlistedError,
     FactNotFoundError,
     FactOverwriteError,
     InvalidPathError,
     ReenlistError,
 )
-from dragonfly_adapter import DragonflyFactStoreAdapter
-from metrics import MetricsCollector
-from test_support import TEST_URL, create_test_adapter, flush_test_store
+from thor_engine.store.dragonfly_adapter import DragonflyFactStoreAdapter
+from thor_engine.store.metrics import MetricsCollector
+from store_support import TEST_URL, create_test_adapter, flush_test_store
 
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
