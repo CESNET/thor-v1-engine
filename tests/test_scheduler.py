@@ -171,6 +171,12 @@ class ResultTests(SchedulerTestCase):
         self.assertNotIn("summary", self.doc)
         self.assertEqual(self.doc["dns"]["a_records"], [1])
 
+    def test_result_from_another_run_is_dropped(self) -> None:
+        self.handle(self.records.enlist(), Records(correlation_id="old-run").result("dns", {"a_records": [1]}))
+
+        self.assertNotIn("dns", self.doc)
+        self.assertEqual(self.doc["settled"]["task:dns"]["status"], "running")
+
     def test_result_for_an_unknown_domain_is_dropped(self) -> None:
         self.handle(self.records.result("dns", {"a_records": []}))
 

@@ -241,6 +241,9 @@ class _Step:
         if self.doc["state"] in TERMINAL:
             self.late = True
             return False
+        if envelope.correlation_id != self._engine.get("correlation_id"):
+            log.warning("dropping %s for %s: it belongs to another run", _describe(envelope), envelope.domain)
+            return False
         node = self.flow.nodes.get(data["node_id"])
         entry = self._settled.get(data["node_id"], {})
         if node is None or node.service != data["service"] or entry.get("status") != RUNNING:
