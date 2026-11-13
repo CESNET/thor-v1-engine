@@ -2,7 +2,7 @@ from kafka import KafkaProducer
 import json
 
 
-producer = KafkaProducer(bootstrap_servers='192.168.0.112:9092')
+producer = KafkaProducer(bootstrap_servers='localhost:9092')
 
 topic = "thor.enlist"
 x = {

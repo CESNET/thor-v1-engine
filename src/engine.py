@@ -1,239 +1,164 @@
-﻿""" Orchestrator core and event loop for THOR engine V1 (name still undecided :D)
-TODO: add a brief overview of this file and the inner workings of the engine
-
+﻿"""The THOR V1 engine's runtime
 Author: Alex Petras (Alex.Petras@cesnet.cz)
 """
 
 import asyncio
 import json
 import sys
-from collections import deque
-from dataclasses import dataclass, field
-
+import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from kafka_transport import Envelope, KafkaRecord, KafkaTransport, KafkaTransportConfig
+from core import (
+    DomainDoc,
+    Enlisted,
+    FlowPlan,
+    ResultArrived,
+    apply_action,
+)
+from helpers.mock_gate import evaluate_gate
+from kafka_transport import (
+    KafkaContractError,
+    KafkaRecord,
+    KafkaTransport,
+    KafkaTransportConfig,
+    Envelope,
+)
 
 KAFKA_SERVER = "localhost:9092"
+DEPLOYMENT_DIR = Path("deployments")
 
-class DeploymentRegister:
-    def __init__(self, root: Path):
-        self.root = root
-        self.root.mkdir(parents=True, exist_ok=True)
-        self.payload: tuple[str, Any] = ()
-
-    def _path(self, version: str) -> Path:
-        return self.root / f"{version}.json"
-
-    def deploy(self, artifact: dict, alias: str) -> str:
-        version = artifact.get("version")
-
-        if not isinstance(version, str):
-            raise ValueError(f"Invalid version")
-
-        payload = (alias, artifact)
-        #self._path(version).write_text(json.dumps(payload, sort_keys=True))
-        self.payload = payload
-        return version
-
-    def load(self, version: str) -> dict:
-        return json.loads(self._path(version).read_text())
-
-
-class ArtifactLoader:
-    def __init__(self, register: DeploymentRegister):
-        self.register = register
-        self._cache: dict[str, dict] = {}
-
-    def load(self, artifact: dict[str, Any]) -> dict:
-        if artifact["version"] not in self._cache:
-            self._cache[artifact["version"]] = artifact
-        return self._cache[artifact["version"]]
-
-
-    def list_versions(self):
-        #for p in self.root.glob("*.json"):
-        #    data = json.loads(p.read_text())
-        #    yield p.stem, data["alias"]
-        #print("TODO!!")
-        print(self._cache)
 
 class ShutdownRequested(Exception):
     pass
 
 
-@dataclass
-class DomainState:
-    facts: dict[str, Any] = field(default_factory=dict)
-    available_facts: set[str] = field(default_factory=set)
-    dispatched_nodes: set[str] = field(default_factory=set)
-    settled_nodes: set[str] = field(default_factory=set)
+def utc_now() -> str:
+    """ISO-8601 UTC"""
+    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
 
-def store_fact(domain_state: DomainState, key: str, value: Any) -> bool:
-    if key in domain_state.facts:
-        print(f"Fact '{key}' already exists; ignoring duplicate result")
-        return False
+class DeploymentRegistry:
+    """Deployed flow artifacts, each with the plan compiled from it."""
 
-    domain_state.facts[key] = value
-    domain_state.available_facts.add(key)
-    print(f"Saved key '{key}' with value='{value}' to the fact store")
-    return True
+    def __init__(self, root: Path = DEPLOYMENT_DIR) -> None:
+        self.root = root
+        self.root.mkdir(parents=True, exist_ok=True)
+        self._plans: dict[str, FlowPlan] = {}
+        self._aliases: dict[str, str] = {}
+        self.current_version: str | None = None
 
+    def deploy(self, artifact: dict[str, Any], alias: str) -> FlowPlan:
+        plan = FlowPlan.build(artifact)
+        self._path(plan.version).write_text(json.dumps(artifact, indent=2, sort_keys=True))
+        self._plans[plan.version] = plan
+        self._aliases[plan.version] = alias
+        self.current_version = plan.version
+        return plan
 
-def dispatch_node(
-    node: Any,
-    schema_version: int,
-    correlation_id: str,
-    domain: str,
-    occurred_at: str,
-    flow_version: str,
-    transport: KafkaTransport,
-    domain_state: DomainState,
-) -> None:
-    try:
-        facts = {}
-        for fact in node["wait_for_facts"]:
-            facts[fact] = domain_state.facts[fact]
+    def current(self) -> FlowPlan | None:
+        if self.current_version is None:
+            return None
+        return self._plans[self.current_version]
 
-        message = Envelope(
-            id=node["id"],
-            type="service.dispatch",
-            schema_version=schema_version,
-            correlation_id=correlation_id,
-            domain=domain,
-            occurred_at=occurred_at,
-            data={
-                "node_id": node["id"],
-                "service": node["id"].split(":")[-1],
-                "flow_version": flow_version,
-                "args": {},
-                "facts": facts,
-            },
-        )
-        transport.publish_dispatch(message)
-        print(f"Dispatched node '{node['id']}'")
-        print(message.to_json_bytes().decode("utf-8"))
-    except Exception as e:
-        print(e)
-    pass
-
-def check_for_nodes_ready_to_be_dispatched(
-    fact: str,
-    graph: dict[str, Any],
-    available_facts: set[str],
-    dispatched_nodes: set[str],
-    message: Envelope,
-    transport: KafkaTransport,
-    domain_state: DomainState,
-) -> None:
-    node_by_id = {node["id"]: node for node in graph["nodes"]}
-    for node_id in graph.get("triggers", {}).get(fact, []):
-        node = node_by_id[node_id]
-        if (
-            node["kind"] != "task"
-            or node_id in dispatched_nodes
-            or not all(required in available_facts for required in node["wait_for_facts"])
-            or node["wait_for_settled"]
-        ):
-            continue
-
-        print(f"dispatching node {node_id}")
-        dispatch_node(
-            node,
-            graph["schema_version"],
-            message.correlation_id,
-            message.domain,
-            message.occurred_at,
-            graph["version"],
-            transport,
-            domain_state,
-        )
-        dispatched_nodes.add(node_id)
-
-
-def scheduler(
-    record: KafkaRecord,
-    graph: dict[str, Any],
-    transport: KafkaTransport,
-    domains: dict[str, DomainState],
-) -> None:
-    """The pure scheduler function"""
-    msg = record.envelope
-    if msg.type == "domain.enlist":
-        domain_state = domains.setdefault(msg.domain, DomainState())
-        fact_events = deque()
-
-        store_base_facts(msg, graph["version"], domain_state)
-        fact_events.extend(domain_state.available_facts)
-
-        while fact_events:
-            fact = fact_events.popleft()
-            check_for_nodes_ready_to_be_dispatched(
-                fact,
-                graph,
-                domain_state.available_facts,
-                domain_state.dispatched_nodes,
-                msg,
-                transport,
-                domain_state,
+    def plan_for(self, version: str | None) -> FlowPlan:
+        """The plan a domain is pinned to. Unknown means the artifact was never deployed here."""
+        if version is None or version not in self._plans:
+            raise LookupError(
+                f"domain is pinned to flow version {version!r}, which is not deployed; "
+                "the engine must hold every version with live domains"
             )
-        #print(f"finished domain '{msg.domain}' should now print the verdict - not implemented yet")
-        return
-    if msg.type == "service.result":
-        domain_state = domains.get(msg.domain)
-        if domain_state is None:
-            print(f"Result for unknown domain '{msg.domain}'; ignoring")
-            return
+        return self._plans[version]
 
-        node_id = msg.data["node_id"]
-        if node_id in domain_state.settled_nodes:
-            print(f"Duplicate result for node '{node_id}'; ignoring")
-            return
+    def versions(self) -> list[str]:
+        return [
+            f"{version} ({self._aliases[version]})"
+            + (" [current]" if version == self.current_version else "")
+            for version in self._plans
+        ]
 
-        fact_events = deque()
-        for key, value in msg.data["facts"].items():
-            if store_fact(domain_state, key, value):
-                fact_events.append(key)
-
-        domain_state.settled_nodes.add(node_id)
-        while fact_events:
-            fact = fact_events.popleft()
-            check_for_nodes_ready_to_be_dispatched(
-                fact,
-                graph,
-                domain_state.available_facts,
-                domain_state.dispatched_nodes,
-                msg,
-                transport,
-                domain_state,
-            )
-        return
-
-
-def store_base_facts(message: Envelope, version: str, domain_state: DomainState) -> None:
-    store_fact(domain_state, "dn", message.domain)
-    store_fact(domain_state, "origin", message.data["origin"])
-    store_fact(domain_state, "args", message.data["args"])
-    store_fact(domain_state, "enlisted_at", message.occurred_at)
-    store_fact(domain_state, "flow_version", version)
+    def _path(self, version: str) -> Path:
+        return self.root / f"{version}.json"
 
 
 class Engine:
-
-    def __init__(self):
+    def __init__(self) -> None:
         self.running = True
-        dr = DeploymentRegister(Path("."))
-        self.loader = ArtifactLoader(dr)
-        self.domains: dict[str, DomainState] = {}
-        self.transport = KafkaTransport(
-            KafkaTransportConfig(
-                bootstrap_servers=KAFKA_SERVER,
-                group_id="thor-engine-test",
-                service_names=("lex_clf_1", "lex_clf_2"),
-            )
+        self.registry = DeploymentRegistry()
+        # The placeholder store: domain name -> serialized document. See store_save.
+        self.docs: dict[str, dict[str, Any]] = {}
+        self.transport: KafkaTransport | None = None
+        self._deployed = asyncio.Event()
+        # The seams core.py needs from the outside world: a gate evaluator (a stub for
+        # now), and somewhere to put the rules it had to enforce.
+        self.evaluate_gate = evaluate_gate
+        self.report = lambda reason: print(f"  ! {reason}")
+
+    # -- the store placeholder ------------------------------------------------------------
+
+    def store_load(self, domain: str) -> DomainDoc | None:
+        """Return a private copy of a domain's document, or None if it has none."""
+        stored = self.docs.get(domain)
+        if stored is None:
+            return None
+        return DomainDoc.from_json(json.loads(json.dumps(stored)))
+
+    def store_save(self, doc: DomainDoc) -> None:
+        """Write the document and "acknowledge" it by returning."""
+        self.docs[doc.domain] = json.loads(json.dumps(doc.to_json()))
+
+    # -- one record -----------------------------------------------------------------------
+
+    def handle_record(self, record: KafkaRecord) -> None:
+        """Apply one Kafka record: load, decide, save, publish."""
+        message = record.envelope.as_dict()
+        domain = message["domain"]
+
+        if message["type"] == "domain.enlist":
+            if domain in self.docs:
+                self.report(f"{domain}: already enlisted, ignoring the duplicate")
+                return
+            plan = self.registry.current()
+            if plan is None:
+                raise RuntimeError("an enlist arrived before any flow was deployed")
+            doc = DomainDoc(domain)
+            action = Enlisted(message)
+        else:
+            doc = self.store_load(domain)
+            if doc is None:
+                raise LookupError(
+                    f"result for domain {domain!r}, which was never enlisted on this engine"
+                )
+            # Pinned, not current: a domain finishes on the flow it started on.
+            plan = self.registry.plan_for(doc.flow_version)
+            action = ResultArrived(message)
+
+        outbox = apply_action(
+            doc, plan, action, self.evaluate_gate, utc_now(), self.report
         )
+
+        if doc.dirty:
+            self.store_save(doc)
+        for body in outbox:
+            self.publish(body)
+
+    def publish(self, body: dict[str, Any]) -> None:
+        """Stamp this message with its own identity and send it."""
+        if self.transport is None:
+            raise RuntimeError("no transport: nothing can be published before a deploy")
+        envelope = Envelope(id=str(uuid.uuid7()), **body)
+        if envelope.type == "service.dispatch":
+            self.transport.publish_dispatch(envelope)
+            print(f"  -> dispatch {envelope.data['node_id']}")
+        elif envelope.type == "domain.finish":
+            self.transport.publish_finish(envelope)
+            print(f"  -> finish {envelope.domain} {envelope.data['state']}")
+            print(self.docs.get(envelope.domain))
+        else:
+            raise KafkaContractError(f"the engine does not produce {envelope.type!r}")
+
+    # -- operator commands ----------------------------------------------------------------
 
     async def handle_command(self, line: str) -> None:
         if len(line) < 2:
@@ -244,35 +169,66 @@ class Engine:
         match cmd:
             case "deploy":
                 if len(args) != 2:
-                    print("you need to provide exactly one filename and alias")
+                    print("usage: deploy <artifact-file> <alias>")
                     return
-
-                # read file from args[0]
-                d = ""
-                with open(args[0]+".json") as f:
-                    d = json.load(f)
-
-                artifact = self.loader.load(d)
-                print("artifact:")
-                print(artifact)
-                self.loader.register.deploy(artifact, args[1])
-                print(f"{args[0], args[1]}")
+                self.deploy(args[0], args[1])
+            case "show":
+                self.show(args[0] if args else "")
             case "status":
-                print(f"running={self.running}, pending tasks: {len(asyncio.all_tasks())}")
+                pending = [domain for domain in self.docs if self.docs[domain]["state"] == "running"]
+                print(f"running={self.running}, domains live={len(self.docs)}, unfinished={len(pending)}")
+                if pending:
+                    print("  unfinished: " + ", ".join(sorted(pending)))
             case "list":
-                self.loader.list_versions()
+                print("\n".join(self.registry.versions()) or "nothing deployed")
             case "exit" | "quit":
                 print("Shutting down the engine")
                 raise ShutdownRequested()
-            case "":
-                print("Hhi")
-                pass
+            case "help":
+                print("deploy <file> <alias> | show <domain> | status | list | exit")
             case _:
-                print(f"unkown command: {cmd!r} (try `help`)")
+                print(f"unknown command: {cmd!r} (try `help`)")
+
+    def deploy(self, filename: str, alias: str) -> None:
+        path = Path(filename)
+        if path.suffix != ".json":
+            path = path.with_suffix(".json")
+
+        try:
+            artifact = json.loads(path.read_text())
+            plan = self.registry.deploy(artifact, alias)
+        except Exception as error:
+            print(f"refused {path}: {error}")
+            return
+
+        print(f"deployed {alias} as flow version {plan.version}")
+
+        if self.transport is not None:
+            self.transport.close()
+        self.transport = self._open_transport(plan)
+        self._deployed.set()
+
+    def show(self, domain: str) -> None:
+        """Print a domain's document -- the only window into the decisions without tests."""
+        stored = self.docs.get(domain)
+        if stored is None:
+            print(f"no document for {domain!r}")
+            return
+        print(json.dumps(stored, indent=2, sort_keys=True))
+
+    def _open_transport(self, plan: FlowPlan) -> KafkaTransport:
+        return KafkaTransport(
+            KafkaTransportConfig(
+                bootstrap_servers=KAFKA_SERVER,
+                group_id="thor-engine-test",
+                service_names=plan.service_names,
+            )
+        )
+
 
     async def run_cli(self) -> None:
         loop = asyncio.get_running_loop()
-        print("Commands: deploy / status / list / exit")
+        print("Commands: deploy / show / status / list / help / exit")
         while self.running:
             line = await loop.run_in_executor(None, sys.stdin.readline)
             if not line:
@@ -280,23 +236,10 @@ class Engine:
             await self.handle_command(line)
 
     async def run_event_source(self) -> None:
+        await self._deployed.wait()
         loop = asyncio.get_running_loop()
         while self.running:
-            if not self.loader.register.payload:
-                await asyncio.sleep(0.1)
-                continue
-
-            def process_record() -> None:
-                self.transport.process_one(
-                    lambda record: scheduler(
-                        record,
-                        self.loader.register.payload[1],
-                        self.transport,
-                        self.domains,
-                    )
-                )
-
-            await loop.run_in_executor(None, process_record)
+            await loop.run_in_executor(None, self.transport.process_one, self.handle_record)
 
     async def run(self) -> None:
         cli = asyncio.create_task(self.run_cli())
@@ -310,11 +253,11 @@ class Engine:
         for task in pending:
             task.cancel()
         for task in done:
-            exc = task.exception()
-            if exc and not isinstance(exc, asyncio.CancelledError):
-                print(f"task ended with error: {exc}")
+            error = task.exception()
+            if error and not isinstance(error, asyncio.CancelledError):
+                print(f"task ended with error: {error}")
+                raise error
 
-    # Signal handler
     def request_shutdown(self, *_) -> None:
         self.running = False
         print("\nSIG shutdown")
@@ -326,7 +269,8 @@ async def main() -> None:
         await engine.run()
     finally:
         engine.running = False
-        engine.transport.close()
+        if engine.transport is not None:
+            engine.transport.close()
         print("Engine is stopped")
 
 
