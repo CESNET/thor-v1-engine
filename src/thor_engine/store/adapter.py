@@ -10,6 +10,25 @@ logger = logging.getLogger("thor_store.adapter")
 DOMAIN_KEY_PREFIX = "thor:domain:"
 
 
+def new_domain_document(dn: str, origin: str, args: dict, enlisted_at: str, flow_version: str) -> dict:
+    """The document a freshly enlisted domain starts with."""
+    return {
+        "dn": dn,
+        "origin": origin,
+        "args": args or {},
+        "enlisted_at": enlisted_at,
+        "flow_version": flow_version,
+        "settled": {},
+        "state": "running",
+        "verdict": None,
+        "verdict_threat": None,
+        "verdict_at": None,
+        "verdict_gate": None,
+        "verdict_case": None,
+        "verdict_flow_version": None,
+    }
+
+
 class FactStoreAdapter(ABC):
 
     def __init__(self, metrics: Optional[MetricsCollector] = None):

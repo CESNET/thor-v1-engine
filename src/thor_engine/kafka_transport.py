@@ -15,7 +15,7 @@ from base64 import b64encode
 from collections import OrderedDict, deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from confluent_kafka import Consumer, KafkaException, Message, Producer
@@ -771,6 +771,11 @@ class KafkaTransport:
             raise RuntimeError("KafkaTransport is closed")
         if self._poisoned:
             raise RuntimeError("KafkaTransport failed while processing a record; recreate it to replay")
+
+
+def utc_timestamp() -> str:
+    """Current time in the envelope timestamp format."""
+    return datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
 def _validate_envelope(value: Mapping[str, Any]) -> None:

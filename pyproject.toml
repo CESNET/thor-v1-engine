@@ -12,5 +12,8 @@ dependencies = [
     "redis>=5,<9",
 ]
 
+[project.scripts]
+thor-engine = "thor_engine.cli:main"
+
 [tool.setuptools.packages.find]
 where = ["src"]

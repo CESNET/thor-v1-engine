@@ -1,0 +1,209 @@
+from __future__ import annotations
+
+import unittest
+
+from engine_support import MemoryStore, Records, RecordingOutputs, artifact, gate, staged_flow, task
+from thor_engine.flow import Flow, FlowRegistry
+from thor_engine.scheduler import Scheduler
+
+
+NOW = "2026-08-19T09:30:05Z"
+
+
+class SchedulerTestCase(unittest.TestCase):
+    flow_artifact = staticmethod(staged_flow)
+
+    def setUp(self) -> None:
+        self.flows = FlowRegistry.of([Flow.from_artifact(self.flow_artifact())])
+        self.store = MemoryStore()
+        self.outputs = RecordingOutputs()
+        self.scheduler = Scheduler(self.flows, self.store, self.outputs, clock=lambda: NOW)
+        self.records = Records()
+
+    def handle(self, *records) -> None:
+        for record in records:
+            self.scheduler.handle(record)
+
+    @property
+    def doc(self) -> dict:
+        return self.store.document("example.com")
+
+
+class EnlistTests(SchedulerTestCase):
+    def test_enlist_pins_the_flow_and_dispatches_ready_tasks(self) -> None:
+        self.handle(self.records.enlist(args={"timeout": 9, "unrelated": True}))
+
+        self.assertEqual(self.outputs.dispatched_nodes(), ["task:dns", "task:lex"])
+        dispatch = self.outputs.dispatches[0]
+        self.assertEqual(dispatch.domain, "Example.com")
+        self.assertEqual(dispatch.correlation_id, "corr-1")
+        self.assertEqual(dispatch.occurred_at, NOW)
+        self.assertEqual(
+            dict(dispatch.data),
+            {
+                "node_id": "task:dns",
+                "service": "dns",
+                "flow_version": "v1",
+                "args": {"timeout": 9},
+                "facts": {"dn": "example.com"},
+            },
+        )
+        self.assertEqual(self.doc["settled"]["task:dns"]["status"], "running")
+        self.assertEqual(self.outputs.tracked, [("Example.com", "v1")])
+
+    def test_repeated_enlist_is_ignored(self) -> None:
+        self.handle(self.records.enlist(), self.records.enlist())
+
+        self.assertEqual(self.outputs.dispatched_nodes(), ["task:dns", "task:lex"])
+
+    def test_enlist_interrupted_after_the_document_was_created_is_completed(self) -> None:
+        record = self.records.enlist()
+        self.store.enlist_domain("Example.com", "feed:test", {}, "2026-08-19T09:30:00Z", "v1")
+
+        self.handle(record)
+
+        self.assertEqual(self.outputs.dispatched_nodes(), ["task:dns", "task:lex"])
+
+    def test_flow_without_runnable_nodes_exhausts_at_enlist(self) -> None:
+        self.flows.deploy(Flow.from_artifact(artifact("empty", [task("lex", wait=["never"], produces=["y"])])))
+
+        self.handle(self.records.enlist())
+
+        self.assertEqual(self.doc["state"], "exhausted")
+        self.assertEqual(self.doc["settled"]["task:lex"]["status"], "skipped")
+        self.assertEqual(len(self.outputs.finishes), 1)
+
+
+class ResultTests(SchedulerTestCase):
+    def test_scoped_facts_are_written_under_the_scope(self) -> None:
+        self.handle(self.records.enlist(), self.records.result("dns", {"a_records": ["192.0.2.1"]}))
+
+        self.assertEqual(self.doc["dns"], {"a_records": ["192.0.2.1"]})
+        self.assertEqual(self.doc["settled"]["task:dns"], {"status": "done", "at": NOW, "attempts": 1})
+
+    def test_passing_gate_releases_the_next_step(self) -> None:
+        self.handle(
+            self.records.enlist(),
+            self.records.result("dns", {"a_records": []}),
+            self.records.result("lex", {"lex_score": 0.2}),
+        )
+
+        self.assertTrue(self.doc["gate-pass:lex"])
+        self.assertEqual(self.outputs.dispatched_nodes()[-1], "task:report")
+        report = self.outputs.dispatches[-1]
+        self.assertEqual(report.data["facts"], {"dns": {"a_records": []}, "gate-pass:lex": True})
+
+    def test_halting_gate_finishes_the_domain_with_its_verdict(self) -> None:
+        self.handle(
+            self.records.enlist(),
+            self.records.result("dns", {"a_records": []}),
+            self.records.result("lex", {"lex_score": 0.95}),
+        )
+
+        self.assertEqual(self.doc["state"], "halted")
+        self.assertEqual(self.doc["verdict"], "malicious")
+        self.assertEqual(self.doc["verdict_gate"], "gate:lex")
+        self.assertNotIn("task:report", self.doc["settled"])
+        [finish] = self.outputs.finishes
+        self.assertEqual(finish.data["state"], "halted")
+        self.assertEqual(finish.data["store_key"], "thor:domain:example.com")
+        self.assertEqual(finish.data["flow_version"], "v1")
+
+    def test_failure_skips_dependents_and_the_domain_exhausts(self) -> None:
+        self.handle(
+            self.records.enlist(),
+            self.records.result("dns", outcome="error"),
+            self.records.result("lex", {"lex_score": 0.2}),
+        )
+
+        self.assertEqual(self.doc["settled"]["task:dns"]["status"], "failed")
+        self.assertEqual(self.doc["settled"]["task:report"]["status"], "skipped")
+        self.assertEqual(self.doc["state"], "exhausted")
+        self.assertIsNone(self.doc["verdict"])
+        self.assertEqual(self.outputs.finishes[0].data["state"], "exhausted")
+
+    def test_results_after_the_verdict_are_dropped_as_late(self) -> None:
+        self.flows.deploy(
+            Flow.from_artifact(
+                artifact(
+                    "eager",
+                    [
+                        task("lex", wait=["dn"], produces=["lex_score"]),
+                        task("dns", wait=["dn"], produces=["a_records"]),
+                        gate("lex", after=["task:lex"], condition={"op": "eval", "key": "lex_score", "gt": 0.9}),
+                    ],
+                )
+            )
+        )
+        self.handle(self.records.enlist(), self.records.result("lex", {"lex_score": 1.0}))
+        writes = self.store.writes
+
+        self.handle(self.records.result("dns", {"a_records": []}))
+
+        self.assertEqual(self.store.writes, writes)
+        self.assertEqual(len(self.outputs.late), 1)
+        self.assertEqual(len(self.outputs.finishes), 1)
+
+    def test_undeclared_facts_are_refused(self) -> None:
+        self.handle(
+            self.records.enlist(),
+            self.records.result("lex", {"lex_score": 0.2, "gate-pass:lex": True}),
+        )
+
+        self.assertNotIn("gate-pass:lex", self.doc)
+
+    def test_results_for_undispatched_or_settled_nodes_are_dropped(self) -> None:
+        self.handle(self.records.enlist(), self.records.result("report", {"summary": "forged"}))
+        self.handle(self.records.result("dns", {"a_records": [1]}), self.records.result("dns", {"a_records": [2]}))
+
+        self.assertNotIn("summary", self.doc)
+        self.assertEqual(self.doc["dns"]["a_records"], [1])
+
+    def test_result_for_an_unknown_domain_is_dropped(self) -> None:
+        self.handle(self.records.result("dns", {"a_records": []}))
+
+        self.assertEqual(self.store.documents, {})
+        self.assertEqual(self.outputs.dispatches, [])
+
+    def test_domains_finish_on_the_version_they_were_enlisted_with(self) -> None:
+        self.handle(self.records.enlist())
+        self.flows.deploy(Flow.from_artifact(staged_flow("v2")))
+        self.handle(self.records.result("dns", {"a_records": []}), self.records.result("lex", {"lex_score": 0.1}))
+
+        self.assertEqual(self.outputs.dispatches[-1].data["flow_version"], "v1")
+
+
+class ReplayTests(SchedulerTestCase):
+    def test_replayed_record_resends_its_dispatches_without_writing(self) -> None:
+        enlist = self.records.enlist()
+        self.handle(enlist)
+        writes = self.store.writes
+
+        self.handle(enlist)
+
+        self.assertEqual(self.store.writes, writes)
+        self.assertEqual(self.outputs.dispatched_nodes(), ["task:dns", "task:lex"] * 2)
+        self.assertEqual(self.outputs.tracked, [("Example.com", "v1")])
+
+    def test_replayed_record_resends_its_finish(self) -> None:
+        verdict = self.records.result("lex", {"lex_score": 0.99})
+        self.handle(self.records.enlist(), self.records.result("dns", {"a_records": []}), verdict)
+
+        self.handle(verdict)
+
+        self.assertEqual(len(self.outputs.finishes), 2)
+        self.assertEqual(self.outputs.finishes[0], self.outputs.finishes[1])
+
+    def test_replay_does_not_redispatch_into_a_finished_domain(self) -> None:
+        enlist = self.records.enlist()
+        self.handle(enlist, self.records.result("dns", {"a_records": []}))
+        self.handle(self.records.result("lex", {"lex_score": 0.99}))
+        dispatched = len(self.outputs.dispatches)
+
+        self.handle(enlist)
+
+        self.assertEqual(len(self.outputs.dispatches), dispatched)
+
+
+if __name__ == "__main__":
+    unittest.main()

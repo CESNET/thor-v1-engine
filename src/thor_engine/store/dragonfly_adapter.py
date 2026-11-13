@@ -6,7 +6,7 @@ from typing import Any, Callable, List, Optional, Union
 import redis
 from redis.exceptions import WatchError
 
-from .adapter import DOMAIN_KEY_PREFIX, FactStoreAdapter
+from .adapter import DOMAIN_KEY_PREFIX, FactStoreAdapter, new_domain_document
 from .exceptions import (
     DomainNotEnlistedError,
     FactOverwriteError,
@@ -80,6 +80,7 @@ class DragonflyFactStoreAdapter(FactStoreAdapter):
 
         A document that becomes terminal in this update is indexed for
         eviction in the same transaction, whichever API made it terminal.
+        An ``update_fn`` that returns ``False`` leaves the document unwritten.
         """
         key = self._domain_key(dn)
         with self._client.pipeline() as pipe:
@@ -91,7 +92,8 @@ class DragonflyFactStoreAdapter(FactStoreAdapter):
                         raise DomainNotEnlistedError(f"Domain '{dn}' is not enlisted.")
                     doc = json.loads(raw)
                     was_terminal = doc.get("state") in TERMINAL_STATES
-                    update_fn(doc)
+                    if update_fn(doc) is False:
+                        return doc
                     pipe.multi()
                     pipe.set(key, _dumps(doc))
                     if not was_terminal and doc.get("state") in TERMINAL_STATES:
@@ -108,21 +110,7 @@ class DragonflyFactStoreAdapter(FactStoreAdapter):
 
     def enlist_domain(self, dn: str, origin: str, args: dict, enlisted_at: str, flow_version: str) -> None:
         dn = self.normalize_dn(dn)
-        doc = {
-            "dn": dn,
-            "origin": origin,
-            "args": args or {},
-            "enlisted_at": enlisted_at,
-            "flow_version": flow_version,
-            "settled": {},
-            "state": "running",
-            "verdict": None,
-            "verdict_threat": None,
-            "verdict_at": None,
-            "verdict_gate": None,
-            "verdict_case": None,
-            "verdict_flow_version": None,
-        }
+        doc = new_domain_document(dn, origin, args, enlisted_at, flow_version)
         if not self._client.set(self._domain_key(dn), _dumps(doc), nx=True):
             if self.metrics:
                 self.metrics.increment("re_enlistment_rejected")
