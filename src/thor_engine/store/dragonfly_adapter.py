@@ -26,7 +26,9 @@ TERMINAL_NODE_STATES = frozenset({"done", "failed", "skipped"})
 
 
 def _dumps(doc: dict) -> str:
-    return json.dumps(doc, separators=(",", ":"), ensure_ascii=False)
+    # ASCII escaping keeps any string encodable; NaN/Infinity would make the
+    # document unreadable for every other JSON consumer.
+    return json.dumps(doc, separators=(",", ":"), allow_nan=False)
 
 
 class DragonflyFactStoreAdapter(FactStoreAdapter):

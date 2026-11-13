@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 import time
 from base64 import b64encode
@@ -45,6 +46,9 @@ _DISPATCH_TRACKING_TTL_SECONDS = 3_600.0
 _MAX_TERMINAL_DOMAINS = 100_000
 _TERMINAL_TTL_SECONDS = 86_400.0
 _MAX_RECORDED_DELIVERY_ERRORS = 1_000
+# Deep enough for any realistic fact document, shallow enough that nothing
+# downstream (store encoding, dispatch snapshots) can hit the recursion limit.
+MAX_PAYLOAD_DEPTH = 64
 
 
 class KafkaContractError(ValueError):
@@ -108,8 +112,11 @@ class Envelope:
             )
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
             raise KafkaContractError(f"invalid JSON Kafka payload: {exc}") from exc
+        except RecursionError as exc:
+            raise KafkaContractError("Kafka payload is nested too deeply") from exc
         if not isinstance(value, dict):
             raise KafkaContractError("Kafka payload must be a JSON object")
+        _validate_payload_values(value)
         _validate_envelope(value)
         return cls(
             type=value["type"],
@@ -801,6 +808,37 @@ class KafkaTransport:
 def utc_timestamp() -> str:
     """Current time in the envelope timestamp format."""
     return datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _validate_payload_values(payload: Any) -> None:
+    """Reject what JSON parsing accepts but the store or Kafka cannot carry.
+
+    Such a record would pass validation and then fail inside the handler on
+    every redelivery, stopping the partition for good. Rejected here, it goes
+    to the dead-letter topic instead.
+    """
+    pending = [(payload, 1)]
+    while pending:
+        value, depth = pending.pop()
+        if depth > MAX_PAYLOAD_DEPTH:
+            raise KafkaContractError(f"payload is nested deeper than {MAX_PAYLOAD_DEPTH} levels")
+        if isinstance(value, dict):
+            for key, child in value.items():
+                _require_encodable(key)
+                pending.append((child, depth + 1))
+        elif isinstance(value, list):
+            pending.extend((child, depth + 1) for child in value)
+        elif isinstance(value, str):
+            _require_encodable(value)
+        elif isinstance(value, float) and not math.isfinite(value):
+            raise KafkaContractError("payload contains a number outside the JSON range")
+
+
+def _require_encodable(text: str) -> None:
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise KafkaContractError("payload contains an unpaired UTF-16 surrogate") from exc
 
 
 def _validate_envelope(value: Mapping[str, Any]) -> None:

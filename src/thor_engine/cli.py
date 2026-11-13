@@ -11,6 +11,7 @@ import threading
 from pathlib import Path
 
 from thor_engine.engine import Engine, EngineConfig
+from thor_engine.scheduler import DEFAULT_MAX_DISPATCH_BYTES
 from thor_engine.store.exceptions import FactStoreError
 
 
@@ -81,6 +82,7 @@ def main(argv: list[str] | None = None) -> int:
                 metrics_host=args.metrics_host,
                 metrics_port=args.metrics_port,
                 evict_after_seconds=args.evict_after,
+                max_dispatch_bytes=args.max_dispatch_bytes,
             )
         )
     except (OSError, ValueError, FactStoreError) as exc:
@@ -115,6 +117,11 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--evict-after", type=float, default=float(env("THOR_EVICT_AFTER_SECONDS", "86400")),
         help="seconds a finished domain stays in the store; 0 keeps it forever",
+    )
+    parser.add_argument(
+        "--max-dispatch-bytes", type=int,
+        default=int(env("THOR_MAX_DISPATCH_BYTES", str(DEFAULT_MAX_DISPATCH_BYTES))),
+        help="a task whose dispatch would be larger is failed instead of sent",
     )
     parser.add_argument("--metrics-host", default=env("THOR_METRICS_HOST"), help="serve /metrics on this address")
     parser.add_argument("--metrics-port", type=int, default=int(env("THOR_METRICS_PORT", "9100")))

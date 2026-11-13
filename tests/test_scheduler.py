@@ -144,6 +144,18 @@ class ResultTests(SchedulerTestCase):
         self.assertEqual(len(self.outputs.late), 1)
         self.assertEqual(len(self.outputs.finishes), 1)
 
+    def test_oversized_dispatch_fails_the_task_instead_of_sending_it(self) -> None:
+        self.scheduler = Scheduler(self.flows, self.store, self.outputs, clock=lambda: NOW, max_dispatch_bytes=200)
+        self.handle(
+            self.records.enlist(),
+            self.records.result("dns", {"a_records": ["192.0.2.1"] * 50}),
+            self.records.result("lex", {"lex_score": 0.2}),
+        )
+
+        self.assertNotIn("task:report", self.outputs.dispatched_nodes())
+        self.assertEqual(self.doc["settled"]["task:report"]["status"], "failed")
+        self.assertEqual(self.doc["state"], "exhausted")
+
     def test_undeclared_facts_are_refused(self) -> None:
         self.handle(
             self.records.enlist(),

@@ -78,6 +78,19 @@ class EnvelopeTests(unittest.TestCase):
         with self.assertRaisesRegex(KafkaContractError, "supports V1"):
             Envelope.from_json_bytes(payload)
 
+    def test_rejects_values_the_store_or_kafka_cannot_carry(self) -> None:
+        envelope = json.dumps(enlist_envelope().as_dict()).encode()
+        payloads = {
+            "out of range number": envelope.replace(b'"args": {}', b'"args": {"x": 1e999}'),
+            "lone surrogate value": envelope.replace(b'"feed:test"', b'"\\ud800"'),
+            "lone surrogate key": envelope.replace(b'"args": {}', b'"args": {"\\udfff": 1}'),
+            "too deep": envelope.replace(b'"args": {}', b'"args": {"a": ' + b"[" * 70 + b"]" * 70 + b"}"),
+            "recursion": envelope.replace(b'"args": {}', b'"args": {"a": ' + b"[" * 100_000 + b"]" * 100_000 + b"}"),
+        }
+        for case, payload in payloads.items():
+            with self.subTest(case), self.assertRaises(KafkaContractError):
+                Envelope.from_json_bytes(payload)
+
     def test_rejects_non_utc_event_timestamp(self) -> None:
         payload = {
             **enlist_envelope().as_dict(),
@@ -145,6 +158,19 @@ class TransportTestCase(unittest.TestCase):
         message.partition.return_value = partition
         message.offset.return_value = offset
         return message
+
+    def transport_with_dead_letters(self) -> KafkaTransport:
+        metadata = self.metadata(partition_count=3)
+        metadata.topics["thor.dlq"] = SimpleNamespace(error=None, partitions={0: object()})
+        self.producer.list_topics.return_value = metadata
+        return KafkaTransport(
+            KafkaTransportConfig(
+                bootstrap_servers="localhost:9092",
+                group_id="thor-tests",
+                service_names=("lex",),
+                dead_letter_topic="thor.dlq",
+            )
+        )
 
     def committed_offsets(self) -> list[tuple[str, int, int]]:
         self.consumer.commit.assert_called_once()
@@ -238,6 +264,18 @@ class KafkaTransportTests(TransportTestCase):
         self.assertEqual(call["topic"], "thor.dlq")
         self.assertEqual(json.loads(call["value"])["source"]["offset"], 42)
         self.assertEqual(self.committed_offsets(), [("thor.result.lex", 1, 43)])
+
+    def test_poison_payload_goes_to_the_dead_letter_topic(self) -> None:
+        transport = self.transport_with_dead_letters()
+        message = self.message(result_envelope())
+        message.value.return_value = b'{"a":' + b"[" * 100_000 + b"]" * 100_000 + b"}"
+        self.consumer.poll.return_value = message
+        handler = Mock()
+
+        self.assertTrue(transport.process_one(handler))
+
+        handler.assert_not_called()
+        self.assertEqual(self.producer.produce.call_args.kwargs["topic"], "thor.dlq")
 
     def test_record_exposes_stable_broker_idempotency_key(self) -> None:
         self.transport.start()

@@ -312,6 +312,14 @@ class TestDragonflyFactStoreAdapter(unittest.TestCase):
 
         self.assertEqual(self.adapter.get_expired_domains(time.time() + 61, 60.0), [dn])
 
+    def test_documents_are_stored_as_portable_json(self):
+        dn = "encoding.example"
+        self.adapter.enlist_domain(dn, "feed", {"label": "č\ud800"}, "now", "v1")
+
+        self.assertEqual(self.adapter.get_fact(dn, "args.label"), "č\ud800")
+        with self.assertRaises(ValueError):
+            self.adapter.set_fact(dn, "score", float("inf"))
+
     def test_store_key_matches_document_key(self):
         self.adapter.enlist_domain(" Mixed.Example.COM ", "feed", {}, "now", "v1")
 

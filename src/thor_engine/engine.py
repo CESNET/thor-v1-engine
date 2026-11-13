@@ -11,7 +11,7 @@ from typing import Any
 
 from thor_engine.flow import Flow, FlowRegistry
 from thor_engine.kafka_transport import KafkaTransport, KafkaTransportConfig
-from thor_engine.scheduler import Scheduler
+from thor_engine.scheduler import DEFAULT_MAX_DISPATCH_BYTES, Scheduler
 from thor_engine.store import DragonflyFactStoreAdapter, StaleDomainEvictor
 
 
@@ -29,6 +29,7 @@ class EngineConfig:
     metrics_host: str | None = None
     metrics_port: int = 9100
     evict_after_seconds: float = 86_400.0
+    max_dispatch_bytes: int = DEFAULT_MAX_DISPATCH_BYTES
 
 
 class Engine:
@@ -67,7 +68,8 @@ class Engine:
             if config.evict_after_seconds > 0
             else None
         )
-        return cls(flows, transport, Scheduler(flows, store, transport), evictor, store)
+        scheduler = Scheduler(flows, store, transport, max_dispatch_bytes=config.max_dispatch_bytes)
+        return cls(flows, transport, scheduler, evictor, store)
 
     def run(self) -> None:
         """Consume until :meth:`stop` is called. Processing errors propagate."""

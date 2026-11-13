@@ -10,6 +10,7 @@ instead of being lost.
 
 from __future__ import annotations
 
+import json
 import logging
 from collections import deque
 from collections.abc import Callable, Iterable, Mapping
@@ -34,6 +35,9 @@ RUNNING = "running"
 SETTLED = frozenset({"done", "failed", "skipped"})
 TERMINAL = frozenset({"halted", "exhausted"})
 _OUTCOME_STATUS = {"success": "done", "error": "failed", "skip": "skipped"}
+# librdkafka refuses messages over message.max.bytes (1 MB by default); the
+# rest of the envelope has to fit next to the facts and args.
+DEFAULT_MAX_DISPATCH_BYTES = 900_000
 
 
 class DomainStore(Protocol):
@@ -69,11 +73,13 @@ class Scheduler:
         store: DomainStore,
         outputs: Outputs,
         clock: Callable[[], str] = utc_timestamp,
+        max_dispatch_bytes: int = DEFAULT_MAX_DISPATCH_BYTES,
     ) -> None:
         self._flows = flows
         self._store = store
         self._outputs = outputs
         self._clock = clock
+        self._max_dispatch_bytes = max_dispatch_bytes
 
     def handle(self, record: KafkaRecord) -> None:
         envelope = record.envelope
@@ -89,7 +95,7 @@ class Scheduler:
             flow = self._flows.get(doc["flow_version"])
             if flow is None:
                 raise _UnknownFlowVersion(doc["flow_version"])
-            step = _Step(flow, doc, record, now)
+            step = _Step(flow, doc, record, now, self._max_dispatch_bytes)
             steps[:] = [step]
             return step.run()
 
@@ -128,7 +134,6 @@ class Scheduler:
             self._outputs.track_domain_flow(envelope.domain, step.flow.version)
 
     def _dispatch(self, step: _Step, doc: dict, node: Node) -> Envelope:
-        domain_args = doc["args"]
         return Envelope(
             type="service.dispatch",
             schema_version=MESSAGE_SCHEMA_VERSION,
@@ -139,13 +144,7 @@ class Scheduler:
                 "node_id": node.id,
                 "service": node.service,
                 "flow_version": step.flow.version,
-                # The artifact carries resolved args only, so the service's
-                # declared args are approximated by the keys it has.
-                "args": {
-                    **node.args,
-                    **{name: value for name, value in domain_args.items() if name in node.args},
-                },
-                "facts": {key: lookup(doc, key) for key in node.wait_for_facts},
+                **_payload(doc, node),
             },
         )
 
@@ -175,11 +174,14 @@ class _Step:
     touches nothing but ``doc`` and its own fields.
     """
 
-    def __init__(self, flow: Flow, doc: dict, record: KafkaRecord, now: str) -> None:
+    def __init__(
+        self, flow: Flow, doc: dict, record: KafkaRecord, now: str, max_dispatch_bytes: int
+    ) -> None:
         self.flow = flow
         self.doc = doc
         self.record = record
         self.now = now
+        self._max_dispatch_bytes = max_dispatch_bytes
         self.dispatches: list[str] = []
         self.finished = False
         self.enlisted = False
@@ -282,12 +284,22 @@ class _Step:
                 self._settle(node, "skipped", reason="required fact can no longer arrive")
                 queue.extend(self._after_settlement(node, ()))
             elif self._ready(node):
-                self._settled[node.id] = {
-                    "status": RUNNING,
-                    "at": self.now,
-                    "by": self.record.idempotency_key,
-                }
-                self.dispatches.append(node.id)
+                queue.extend(self._start_task(node))
+
+    def _start_task(self, node: Node) -> list[Node]:
+        size = len(json.dumps(_payload(self.doc, node), separators=(",", ":"), ensure_ascii=False).encode())
+        if size > self._max_dispatch_bytes:
+            # Spec: an oversized dispatch is dropped with a warning instead of
+            # trimming its facts. Failing the node lets dependents skip.
+            log.warning(
+                "%s for %s needs a %d byte dispatch, limit is %d; failing the node",
+                node.id, self.doc["dn"], size, self._max_dispatch_bytes,
+            )
+            self._settle(node, "failed", reason=f"dispatch of {size} bytes exceeds the limit")
+            return self._after_settlement(node, ())
+        self._settled[node.id] = {"status": RUNNING, "at": self.now, "by": self.record.idempotency_key}
+        self.dispatches.append(node.id)
+        return []
 
     def _decide(self, gate: Node) -> list[Node]:
         if evaluate(gate.condition, self.doc):
@@ -336,6 +348,16 @@ class _Step:
             and all(self._is_settled(producer) for producer in self.flow.producers_of(key))
             for key in node.wait_for_facts
         )
+
+
+def _payload(doc: dict, node: Node) -> dict[str, Any]:
+    # The artifact carries resolved args only, so the service's declared args
+    # are approximated by the keys it has. Domain values win over flow values.
+    domain_args = doc["args"]
+    return {
+        "args": {**node.args, **{name: value for name, value in domain_args.items() if name in node.args}},
+        "facts": {key: lookup(doc, key) for key in node.wait_for_facts},
+    }
 
 
 def _describe(envelope: Envelope) -> str:
