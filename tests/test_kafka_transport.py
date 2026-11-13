@@ -277,6 +277,31 @@ class KafkaTransportTests(TransportTestCase):
         handler.assert_not_called()
         self.assertEqual(self.producer.produce.call_args.kwargs["topic"], "thor.dlq")
 
+    def test_results_reach_the_handler_after_the_domain_finished_here(self) -> None:
+        finish = Envelope(
+            type="domain.finish",
+            schema_version=1,
+            correlation_id="corr-123",
+            domain="example.com",
+            occurred_at="2026-08-19T09:30:03Z",
+            data={
+                "state": "exhausted",
+                "verdict": None,
+                "verdict_threat": None,
+                "verdict_gate": None,
+                "flow_version": "flow-1",
+                "finished_at": "2026-08-19T09:30:03Z",
+                "store_key": "thor:domain:example.com",
+            },
+        )
+        self.transport._on_delivery(None, Mock(), finish)
+        self.consumer.poll.return_value = self.message(result_envelope())
+        handler = Mock()
+
+        self.transport.process_one(handler)
+
+        handler.assert_called_once()
+
     def test_record_exposes_stable_broker_idempotency_key(self) -> None:
         self.transport.start()
         self.consumer.poll.return_value = self.message(result_envelope())

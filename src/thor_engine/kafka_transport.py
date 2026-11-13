@@ -43,8 +43,6 @@ _CORRELATION_HEADER = "correlation_id"
 _LOGGER = logging.getLogger("thor.audit")
 _MAX_TRACKED_DISPATCHES = 100_000
 _DISPATCH_TRACKING_TTL_SECONDS = 3_600.0
-_MAX_TERMINAL_DOMAINS = 100_000
-_TERMINAL_TTL_SECONDS = 86_400.0
 _MAX_RECORDED_DELIVERY_ERRORS = 1_000
 # Deep enough for any realistic fact document, shallow enough that nothing
 # downstream (store encoding, dispatch snapshots) can hit the recursion limit.
@@ -244,7 +242,6 @@ class KafkaTransport:
         self._metrics_endpoint: MetricsEndpoint | None = None
         self._dispatch_started: OrderedDict[tuple[str, str], float] = OrderedDict()
         self._active_domain_versions: dict[str, str] = {}
-        self._terminal_domain_versions: OrderedDict[str, tuple[str, float]] = OrderedDict()
         self._active_version_counts: dict[str, int] = {}
         self._started = False
         self._closed = False
@@ -394,7 +391,7 @@ class KafkaTransport:
                     dead_lettered += 1
                     continue
                 started = time.monotonic()
-                self._dispatch_to_handler(record, handler)
+                handler(record)
                 handled.append((record, time.monotonic() - started))
             self.flush()
             self._commit(messages)
@@ -448,16 +445,6 @@ class KafkaTransport:
             partition=message.partition(),
             offset=message.offset(),
         )
-
-    def _dispatch_to_handler(self, record: KafkaRecord, handler: Callable[[KafkaRecord], None]) -> None:
-        envelope = record.envelope
-        terminal_version = (
-            self._terminal_version_for(envelope.domain) if envelope.type == "service.result" else None
-        )
-        if terminal_version is not None:
-            self.record_late_result_drop(envelope, flow_version=terminal_version)
-        else:
-            handler(record)
 
     def _commit(self, messages: list[Message]) -> None:
         next_offsets: dict[tuple[str, int], int] = {}
@@ -670,7 +657,6 @@ class KafkaTransport:
                 flow_version=previous,
             )
         self._active_domain_versions[domain] = flow_version
-        self._terminal_domain_versions.pop(domain, None)
         self._active_version_counts[flow_version] = (
             self._active_version_counts.get(flow_version, 0) + 1
         )
@@ -699,7 +685,6 @@ class KafkaTransport:
         case = data.get("case", verdict)
         flow_version = data.get("flow_version", "unknown")
         state = data.get("state", "unknown")
-        self._remember_terminal(envelope.domain, flow_version)
         audit = {
             "event": "domain_verdict",
             "domain": envelope.domain,
@@ -735,28 +720,6 @@ class KafkaTransport:
             if started >= cutoff:
                 break
             self._dispatch_started.popitem(last=False)
-
-    def _remember_terminal(self, domain: str, flow_version: str) -> None:
-        now = time.monotonic()
-        self._expire_terminal_domains(now)
-        self._terminal_domain_versions[domain] = (flow_version, now)
-        self._terminal_domain_versions.move_to_end(domain)
-        while len(self._terminal_domain_versions) > _MAX_TERMINAL_DOMAINS:
-            self._terminal_domain_versions.popitem(last=False)
-
-    def _terminal_version_for(self, domain: str) -> str | None:
-        now = time.monotonic()
-        self._expire_terminal_domains(now)
-        entry = self._terminal_domain_versions.get(domain)
-        return entry[0] if entry is not None else None
-
-    def _expire_terminal_domains(self, now: float) -> None:
-        cutoff = now - _TERMINAL_TTL_SECONDS
-        while self._terminal_domain_versions:
-            _domain, (_version, finished_at) = next(iter(self._terminal_domain_versions.items()))
-            if finished_at >= cutoff:
-                break
-            self._terminal_domain_versions.popitem(last=False)
 
     def _input_topic_for(self, envelope: Envelope) -> str:
         if envelope.type == "domain.enlist":
