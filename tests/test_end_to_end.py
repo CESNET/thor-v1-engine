@@ -1,8 +1,10 @@
 """Transport, scheduler and fact store against a live Kafka and Dragonfly.
 
-Skipped unless both are reachable (`docker compose up -d --wait`). Every run
-starts the engine group and its own readers at the current end of the THOR
-topics, so records left over from earlier runs do not interfere.
+Runs only with THOR_TEST_E2E=1 and a reachable Kafka and Dragonfly
+(`docker compose up -d --wait`). It uses the real thor.* topics, so do not
+run it while another engine is using the same broker. Every run starts at the
+current end of the topics, so records left over from earlier runs do not
+interfere.
 """
 
 from __future__ import annotations
@@ -128,6 +130,7 @@ class Services(threading.Thread):
         self._consumer.close()
 
 
+@unittest.skipUnless(os.environ.get("THOR_TEST_E2E") == "1", "set THOR_TEST_E2E=1 to run")
 class EndToEndTests(unittest.TestCase):
     def setUp(self) -> None:
         admin = _admin()
