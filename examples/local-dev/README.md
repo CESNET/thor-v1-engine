@@ -30,3 +30,14 @@ The engine refuses to start unless every topic exists with the same
 partition count. `thor-engine --help` lists the settings; each one can also
 be given as a `THOR_*` environment variable. Pass `--metrics-host 127.0.0.1`
 to serve Prometheus metrics on port 9100.
+
+## Tests
+
+```sh
+python -m unittest discover -s tests
+```
+
+Unit tests need nothing else. The store, scheduler-on-store and end-to-end
+tests run against the compose stack and are skipped when it is not up;
+`THOR_TEST_STORE_URL` and `THOR_TEST_KAFKA_BOOTSTRAP_SERVERS` point them
+elsewhere.
