@@ -33,6 +33,7 @@ class EngineConfig:
     bootstrap_servers: str
     group_id: str
     store_url: str
+    store_timeout_seconds: float = 5.0
     kafka_options: Mapping[str, Any] = field(default_factory=dict)
     dead_letter_topic: str | None = None
     metrics_host: str | None = None
@@ -61,7 +62,7 @@ class Engine:
     @classmethod
     def from_config(cls, config: EngineConfig) -> Engine:
         flows = FlowDirectory(config.flows_dir, refresh_seconds=config.flows_refresh_seconds)
-        store = DragonflyFactStoreAdapter(url=config.store_url)
+        store = DragonflyFactStoreAdapter(url=config.store_url, timeout=config.store_timeout_seconds)
         transport_config = KafkaTransportConfig(
             bootstrap_servers=config.bootstrap_servers,
             group_id=config.group_id,

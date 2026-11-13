@@ -43,6 +43,7 @@ def main(argv: list[str] | None = None) -> int:
                 bootstrap_servers=args.bootstrap_servers,
                 group_id=args.group_id,
                 store_url=args.store_url,
+                store_timeout_seconds=args.store_timeout,
                 kafka_options=read_properties(args.kafka_config) if args.kafka_config else {},
                 dead_letter_topic=args.dead_letter_topic,
                 metrics_host=args.metrics_host,
@@ -89,6 +90,10 @@ def _parser() -> argparse.ArgumentParser:
         help="topic for records that break the message contract; without it they stop the engine",
     )
     parser.add_argument("--store-url", default=env("THOR_STORE_URL", "redis://localhost:6379"))
+    parser.add_argument(
+        "--store-timeout", type=float, default=env("THOR_STORE_TIMEOUT_SECONDS", "5"),
+        help="seconds to wait for the store before the record is retried",
+    )
     parser.add_argument(
         "--evict-after", type=float, default=env("THOR_EVICT_AFTER_SECONDS", "86400"),
         help="seconds a finished domain stays in the store; 0 keeps it forever",
