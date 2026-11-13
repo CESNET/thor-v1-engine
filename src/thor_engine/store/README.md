@@ -7,7 +7,7 @@ the sole writer.
 ## Requirements
 
 - Docker
-- Python 3.12+ with the project installed (`pip install -e .` from the repo root)
+- [uv](https://docs.astral.sh/uv/); `uv sync` from the repo root installs Python and the dependencies
 
 ## Start the store
 
@@ -45,8 +45,8 @@ before every test, so they never touch data on DB 0. Without a reachable
 Dragonfly they are skipped. From the repository root:
 
 ```bash
-python -m unittest discover -s tests -v                        # whole suite
-python -m unittest discover -s tests -p 'test_store*.py' -v    # store only
+uv run python -m unittest discover -s tests -v                        # whole suite
+uv run python -m unittest discover -s tests -p 'test_store*.py' -v    # store only
 ```
 
 ### Expected log noise

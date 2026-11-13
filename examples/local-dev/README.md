@@ -5,16 +5,16 @@ either lexical score exceeds 0.9. It is small enough to follow a single
 domain through Kafka, the engine and the fact store.
 
 ```sh
-pip install -e .
+uv sync
 docker compose up -d --wait
 
-python scripts/provision_kafka_topics.py --partitions 3 \
+uv run scripts/provision_kafka_topics.py --partitions 3 \
     --flow examples/local-dev/flow.json --dead-letter-topic thor.dlq
 
-thor-engine examples/local-dev --dead-letter-topic thor.dlq
-python examples/kafka/mock_service.py examples/local-dev/flow.json \
+uv run thor-engine examples/local-dev --dead-letter-topic thor.dlq
+uv run examples/kafka/mock_service.py examples/local-dev/flow.json \
     --fact lex_score_1=0.95 --fact lex_score_2=0.25
-python examples/kafka/enlist.py suspicious-login.com
+uv run examples/kafka/enlist.py suspicious-login.com
 ```
 
 The engine logs the verdict, publishes `domain.finish` on `thor.finish`, and
@@ -63,7 +63,7 @@ to serve Prometheus metrics on port 9100.
 ## Tests
 
 ```sh
-python -m unittest discover -s tests
+uv run python -m unittest discover -s tests
 ```
 
 Unit tests need nothing else. The store tests run against the compose stack
