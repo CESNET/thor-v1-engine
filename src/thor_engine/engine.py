@@ -4,18 +4,27 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Mapping
+import time
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from confluent_kafka import KafkaException
+from redis import RedisError
+
 from thor_engine.flow import FlowDirectory, FlowRegistry
-from thor_engine.kafka_transport import KafkaTransport, KafkaTransportConfig
+from thor_engine.kafka_transport import KafkaDeliveryError, KafkaTransport, KafkaTransportConfig
 from thor_engine.scheduler import DEFAULT_MAX_DISPATCH_BYTES, Scheduler
 from thor_engine.store import DragonflyFactStoreAdapter, StaleDomainEvictor
 
 
 log = logging.getLogger(__name__)
+
+# Outages worth waiting out. Anything else is a bug or a misconfiguration
+# and stops the engine.
+TRANSIENT_ERRORS = (KafkaException, KafkaDeliveryError, RedisError)
+MAX_RETRY_DELAY = 30.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,14 +46,14 @@ class Engine:
     def __init__(
         self,
         flows: FlowRegistry,
-        transport: KafkaTransport,
-        scheduler: Scheduler,
+        connect: Callable[[], tuple[KafkaTransport, Scheduler]],
         evictor: StaleDomainEvictor | None = None,
         store: DragonflyFactStoreAdapter | None = None,
+        retry_delay: float = 1.0,
     ) -> None:
         self.flows = flows
-        self._transport = transport
-        self._scheduler = scheduler
+        self._connect = connect
+        self._retry_delay = retry_delay
         self._evictor = evictor
         self._store = store
         self._stop = threading.Event()
@@ -53,27 +62,33 @@ class Engine:
     def from_config(cls, config: EngineConfig) -> Engine:
         flows = FlowDirectory(config.flows_dir, refresh_seconds=config.flows_refresh_seconds)
         store = DragonflyFactStoreAdapter(url=config.store_url)
-        transport = KafkaTransport(
-            KafkaTransportConfig(
-                bootstrap_servers=config.bootstrap_servers,
-                group_id=config.group_id,
-                service_names=tuple(sorted(flows.services)),
-                common_options=config.kafka_options,
-                dead_letter_topic=config.dead_letter_topic,
-                metrics_host=config.metrics_host,
-                metrics_port=config.metrics_port,
-            )
+        transport_config = KafkaTransportConfig(
+            bootstrap_servers=config.bootstrap_servers,
+            group_id=config.group_id,
+            service_names=tuple(sorted(flows.services)),
+            common_options=config.kafka_options,
+            dead_letter_topic=config.dead_letter_topic,
+            metrics_host=config.metrics_host,
+            metrics_port=config.metrics_port,
         )
+
+        def connect() -> tuple[KafkaTransport, Scheduler]:
+            transport = KafkaTransport(transport_config)
+            return transport, Scheduler(flows, store, transport, max_dispatch_bytes=config.max_dispatch_bytes)
+
         evictor = (
             StaleDomainEvictor(store, ttl=config.evict_after_seconds, check_interval=60.0)
             if config.evict_after_seconds > 0
             else None
         )
-        scheduler = Scheduler(flows, store, transport, max_dispatch_bytes=config.max_dispatch_bytes)
-        return cls(flows, transport, scheduler, evictor, store)
+        return cls(flows, connect, evictor, store)
 
     def run(self) -> None:
-        """Consume until :meth:`stop` is called. Processing errors propagate."""
+        """Consume until :meth:`stop` is called.
+
+        After a Kafka or store outage the transport is rebuilt and the
+        uncommitted records are consumed again; other errors propagate.
+        """
         log.info(
             "running flow %s for services %s",
             self.flows.current.version,
@@ -82,8 +97,19 @@ class Engine:
         if self._evictor is not None:
             self._evictor.start()
         try:
-            with self._transport:
-                self._transport.run(self._scheduler.handle, stop=self._stop.is_set)
+            delay = self._retry_delay
+            while not self._stop.is_set():
+                started = time.monotonic()
+                transport, scheduler = self._connect()
+                try:
+                    with transport:
+                        transport.run(scheduler.handle, stop=self._stop.is_set)
+                except TRANSIENT_ERRORS as exc:
+                    if time.monotonic() - started > MAX_RETRY_DELAY:
+                        delay = self._retry_delay
+                    log.error("%s; reconnecting in %.0f s", exc, delay)
+                    self._stop.wait(delay)
+                    delay = min(delay * 2, MAX_RETRY_DELAY)
         finally:
             if self._evictor is not None:
                 self._evictor.stop()
