@@ -44,6 +44,15 @@ domain's version is missing, the engine stops instead of losing its results
 and continues once the artifact is back. A directory with a single artifact
 needs no `current.json`.
 
+## Running several instances
+
+Start more engines with the same `--group-id`; Kafka splits the partitions
+between them, so one domain is always handled by one engine at a time. An
+engine without a partition stays idle, so create the topics with at least as
+many partitions as engines you plan to run, and do not change the count while
+domains are running. All instances must use the same flow directory, store
+and topics.
+
 ## Notes
 
 The engine refuses to start unless every topic exists with the same
