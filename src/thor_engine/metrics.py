@@ -7,7 +7,6 @@ from collections import defaultdict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any
 
-
 _LATENCY_BUCKETS = (0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0)
 _MAX_SERIES_PER_METRIC = 1_000
 
@@ -33,9 +32,7 @@ class TransportMetrics:
         self._known_series: dict[str, set[tuple[tuple[str, str], ...]]] = defaultdict(set)
         self._counters: dict[tuple[str, tuple[tuple[str, str], ...]], float] = defaultdict(float)
         self._gauges: dict[tuple[str, tuple[tuple[str, str], ...]], float] = {}
-        self._histograms: dict[
-            tuple[str, tuple[tuple[str, str], ...]], tuple[list[int], int, float]
-        ] = {}
+        self._histograms: dict[tuple[str, tuple[tuple[str, str], ...]], tuple[list[int], int, float]] = {}
 
     def _key(self, name: str, labels: dict[str, Any]) -> tuple[str, tuple[tuple[str, str], ...]]:
         normalized = tuple(sorted((key, str(value)) for key, value in labels.items()))
@@ -56,9 +53,7 @@ class TransportMetrics:
     def observe(self, name: str, value: float, **labels: Any) -> None:
         with self._lock:
             key = self._key(name, labels)
-            buckets, count, total = self._histograms.get(
-                key, ([0] * len(_LATENCY_BUCKETS), 0, 0.0)
-            )
+            buckets, count, total = self._histograms.get(key, ([0] * len(_LATENCY_BUCKETS), 0, 0.0))
             for index, bound in enumerate(_LATENCY_BUCKETS):
                 if value <= bound:
                     buckets[index] += 1
@@ -76,7 +71,7 @@ class TransportMetrics:
         for (name, labels), value in sorted(gauges):
             lines.append(f"{name}{_labels_text(labels)} {value:g}")
         for (name, labels), (buckets, count, total) in sorted(histograms):
-            for bound, bucket_count in zip(_LATENCY_BUCKETS, buckets):
+            for bound, bucket_count in zip(_LATENCY_BUCKETS, buckets, strict=True):
                 bucket_labels = tuple(sorted((*labels, ("le", str(bound)))))
                 lines.append(f"{name}_bucket{_labels_text(bucket_labels)} {bucket_count}")
             infinite_labels = tuple(sorted((*labels, ("le", "+Inf"))))

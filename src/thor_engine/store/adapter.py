@@ -1,8 +1,10 @@
-from abc import ABC, abstractmethod
-from typing import Any, List, Optional, Union
-from .metrics import MetricsCollector
 import logging
+from abc import ABC, abstractmethod
+from collections.abc import Callable
+from typing import Any
+
 from .exceptions import FactOverwriteError
+from .metrics import MetricsCollector
 from .path_helper import set_by_path
 
 logger = logging.getLogger("thor_store.adapter")
@@ -10,7 +12,7 @@ logger = logging.getLogger("thor_store.adapter")
 DOMAIN_KEY_PREFIX = "thor:domain:"
 
 
-def new_domain_document(dn: str, origin: str, args: dict, enlisted_at: str, flow_version: str) -> dict:
+def new_domain_document(dn: str, origin: str, args: dict | None, enlisted_at: str, flow_version: str) -> dict:
     """The document a freshly enlisted domain starts with."""
     return {
         "dn": dn,
@@ -30,8 +32,7 @@ def new_domain_document(dn: str, origin: str, args: dict, enlisted_at: str, flow
 
 
 class FactStoreAdapter(ABC):
-
-    def __init__(self, metrics: Optional[MetricsCollector] = None):
+    def __init__(self, metrics: MetricsCollector | None = None) -> None:
         self.metrics = metrics
 
     @staticmethod
@@ -44,7 +45,7 @@ class FactStoreAdapter(ABC):
         return f"{DOMAIN_KEY_PREFIX}{cls.normalize_dn(dn)}"
 
     @abstractmethod
-    def enlist_domain(self, dn: str, origin: str, args: dict, enlisted_at: str, flow_version: str) -> None:
+    def enlist_domain(self, dn: str, origin: str, args: dict | None, enlisted_at: str, flow_version: str) -> None:
         pass
 
     @abstractmethod
@@ -64,26 +65,29 @@ class FactStoreAdapter(ABC):
         pass
 
     @abstractmethod
-    def get_node_state(self, dn: str, node_id: str) -> Optional[str]:
+    def get_node_state(self, dn: str, node_id: str) -> str | None:
         pass
 
     @abstractmethod
-    def set_node_state(self, dn: str, node_id: str, state: Union[str, dict], at: Optional[str] = None, attempts: Optional[int] = None) -> None:
+    def set_node_state(
+        self, dn: str, node_id: str, state: str | dict, at: str | None = None, attempts: int | None = None
+    ) -> None:
         pass
 
     @abstractmethod
-    def get_node_settlement(self, dn: str, node_id: str) -> Optional[dict]:
+    def get_node_settlement(self, dn: str, node_id: str) -> dict | None:
         pass
 
     @abstractmethod
     def set_node_settlement(self, dn: str, node_id: str, settlement: dict) -> None:
         pass
 
-    def get_scatter_instance_state(self, dn: str, node_id: str, idx: int) -> Optional[str]:
+    def get_scatter_instance_state(self, dn: str, node_id: str, idx: int) -> str | None:
         return self.get_node_state(dn, f"node_state:{node_id}:{idx}")
 
-    def set_scatter_instance_state(self, dn: str, node_id: str, idx: int, state: Union[str, dict],
-                                   at: Optional[str] = None, attempts: Optional[int] = None) -> None:
+    def set_scatter_instance_state(
+        self, dn: str, node_id: str, idx: int, state: str | dict, at: str | None = None, attempts: int | None = None
+    ) -> None:
         self.set_node_state(dn, f"node_state:{node_id}:{idx}", state, at=at, attempts=attempts)
 
     def is_scatter_settled(self, dn: str, node_id: str, total_instances: int) -> bool:
@@ -101,18 +105,18 @@ class FactStoreAdapter(ABC):
         self,
         dn: str,
         state: str,
-        verdict: Optional[str] = None,
-        verdict_threat: Optional[str] = None,
-        verdict_at: Optional[str] = None,
-        verdict_gate: Optional[str] = None,
-        verdict_case: Optional[str] = None,
-        verdict_flow_version: Optional[str] = None,
-        settled_at: Optional[float] = None
+        verdict: str | None = None,
+        verdict_threat: str | None = None,
+        verdict_at: str | None = None,
+        verdict_gate: str | None = None,
+        verdict_case: str | None = None,
+        verdict_flow_version: str | None = None,
+        settled_at: float | None = None,
     ) -> None:
         pass
 
     @abstractmethod
-    def get_expired_domains(self, current_time: float, ttl: float) -> List[str]:
+    def get_expired_domains(self, current_time: float, ttl: float) -> list[str]:
         pass
 
     @abstractmethod
@@ -120,25 +124,23 @@ class FactStoreAdapter(ABC):
         pass
 
     @abstractmethod
-    def apply_document_update(self, dn: str, update_fn) -> dict:
+    def apply_document_update(self, dn: str, update_fn: Callable[[dict], bool | None]) -> dict:
         pass
 
-    def apply_result(self, dn: str, scope: Optional[str], facts: dict) -> None:
+    def apply_result(self, dn: str, scope: str | None, facts: dict) -> None:
         prefix = f"{scope}." if scope else ""
         written = 0
         duplicates = 0
 
         def _apply(doc: dict) -> None:
             nonlocal written, duplicates
-            written, duplicates = 0, 0 
+            written, duplicates = 0, 0
             for key, value in facts.items():
                 path = f"{prefix}{key}"
                 try:
                     set_by_path(doc, path, value)
                 except FactOverwriteError:
-                    logger.warning(
-                        "Duplicate fact dropped (contract violation): %s/%s", dn, path
-                    )
+                    logger.warning("Duplicate fact dropped (contract violation): %s/%s", dn, path)
                     duplicates += 1
                 else:
                     written += 1

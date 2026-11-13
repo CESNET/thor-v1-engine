@@ -20,7 +20,6 @@ from thor_engine.kafka_transport import (
     RESULT_TOPIC_PREFIX,
 )
 
-
 SERVICE_NAME = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
@@ -85,9 +84,7 @@ def main() -> int:
     mismatched = {topic: count for topic, count in counts.items() if count != args.partitions}
     if mismatched:
         rendered = ", ".join(f"{topic}={count}" for topic, count in mismatched.items())
-        raise RuntimeError(
-            f"all THOR topics must have {args.partitions} partitions; mismatches: {rendered}"
-        )
+        raise RuntimeError(f"all THOR topics must have {args.partitions} partitions; mismatches: {rendered}")
     print(f"Verified {len(topics)} THOR topics with {args.partitions} partitions each")
     return 0
 

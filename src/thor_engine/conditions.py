@@ -111,9 +111,7 @@ class _Evaluation:
         items = self._collection(self._resolve(condition["key"], element))
         if items is None:
             return False
-        return combine(
-            combine(self.run(operand, item) for operand in operands) for item in items
-        )
+        return combine(combine(self.run(operand, item) for operand in operands) for item in items)
 
     def _eval(self, condition: Mapping[str, Any], element: Any) -> bool:
         value = self._resolve(condition["key"], element)

@@ -1,7 +1,8 @@
 import json
 import logging
 import time
-from typing import Any, Callable, List, Optional, Union
+from collections.abc import Callable
+from typing import Any, cast
 
 import redis
 from redis.exceptions import WatchError
@@ -32,12 +33,11 @@ def _dumps(doc: dict) -> str:
 
 
 class DragonflyFactStoreAdapter(FactStoreAdapter):
-
     def __init__(
         self,
         url: str = "redis://localhost:6379",
-        metrics: Optional[MetricsCollector] = None,
-        client: Optional[redis.Redis] = None,
+        metrics: MetricsCollector | None = None,
+        client: redis.Redis | None = None,
         timeout: float = 5.0,
     ) -> None:
         super().__init__(metrics)
@@ -61,10 +61,8 @@ class DragonflyFactStoreAdapter(FactStoreAdapter):
     def close(self) -> None:
         self._client.close()
 
-
     def _domain_key(self, dn: str) -> str:
         return f"{DOMAIN_KEY_PREFIX}{dn}"
-
 
     def _read_document(self, dn: str) -> dict:
         raw = self._client.get(self._domain_key(dn))
@@ -75,8 +73,8 @@ class DragonflyFactStoreAdapter(FactStoreAdapter):
     def _update(
         self,
         dn: str,
-        update_fn: Callable[[dict], None],
-        settled_at: Optional[float] = None,
+        update_fn: Callable[[dict], bool | None],
+        settled_at: float | None = None,
     ) -> dict:
         """Read-modify-write one document under WATCH.
 
@@ -106,11 +104,10 @@ class DragonflyFactStoreAdapter(FactStoreAdapter):
                 except WatchError:
                     continue
 
-    def apply_document_update(self, dn: str, update_fn) -> dict:
+    def apply_document_update(self, dn: str, update_fn: Callable[[dict], bool | None]) -> dict:
         return self._update(self.normalize_dn(dn), update_fn)
 
-
-    def enlist_domain(self, dn: str, origin: str, args: dict, enlisted_at: str, flow_version: str) -> None:
+    def enlist_domain(self, dn: str, origin: str, args: dict | None, enlisted_at: str, flow_version: str) -> None:
         dn = self.normalize_dn(dn)
         doc = new_domain_document(dn, origin, args, enlisted_at, flow_version)
         if not self._client.set(self._domain_key(dn), _dumps(doc), nx=True):
@@ -119,7 +116,6 @@ class DragonflyFactStoreAdapter(FactStoreAdapter):
             raise ReenlistError(f"Domain '{dn}' is already enlisted.")
         if self.metrics:
             self.metrics.increment("enlistments")
-
 
     def get_fact(self, dn: str, path: str) -> Any:
         return get_by_path(self._read_document(self.normalize_dn(dn)), path)
@@ -150,16 +146,14 @@ class DragonflyFactStoreAdapter(FactStoreAdapter):
             new_state = doc.get("state")
             if existing_state in TERMINAL_STATES and new_state != existing_state:
                 raise FactOverwriteError(
-                    f"Domain '{dn}' is terminal ('{existing_state}'); "
-                    "state cannot be changed via set_domain_document."
+                    f"Domain '{dn}' is terminal ('{existing_state}'); state cannot be changed via set_domain_document."
                 )
             current.clear()
             current.update(doc)
 
         self.apply_document_update(dn, _apply)
 
-
-    def get_node_state(self, dn: str, node_id: str) -> Optional[str]:
+    def get_node_state(self, dn: str, node_id: str) -> str | None:
         entry = self._read_document(self.normalize_dn(dn)).get("settled", {}).get(node_id)
         if entry is None:
             return None
@@ -167,8 +161,9 @@ class DragonflyFactStoreAdapter(FactStoreAdapter):
             return entry.get("status")
         return entry
 
-    def set_node_state(self, dn: str, node_id: str, state: Union[str, dict],
-                       at: Optional[str] = None, attempts: Optional[int] = None) -> None:
+    def set_node_state(
+        self, dn: str, node_id: str, state: str | dict, at: str | None = None, attempts: int | None = None
+    ) -> None:
         dn = self.normalize_dn(dn)
 
         def _apply(doc: dict) -> None:
@@ -191,7 +186,7 @@ class DragonflyFactStoreAdapter(FactStoreAdapter):
         if self.metrics:
             self.metrics.increment("node_state_updates")
 
-    def get_node_settlement(self, dn: str, node_id: str) -> Optional[dict]:
+    def get_node_settlement(self, dn: str, node_id: str) -> dict | None:
         return self._read_document(self.normalize_dn(dn)).get("settled", {}).get(node_id)
 
     def set_node_settlement(self, dn: str, node_id: str, settlement: dict) -> None:
@@ -215,18 +210,17 @@ class DragonflyFactStoreAdapter(FactStoreAdapter):
                 return False
         return True
 
-
     def settle_domain(
         self,
         dn: str,
         state: str,
-        verdict: Optional[str] = None,
-        verdict_threat: Optional[str] = None,
-        verdict_at: Optional[str] = None,
-        verdict_gate: Optional[str] = None,
-        verdict_case: Optional[str] = None,
-        verdict_flow_version: Optional[str] = None,
-        settled_at: Optional[float] = None,
+        verdict: str | None = None,
+        verdict_threat: str | None = None,
+        verdict_at: str | None = None,
+        verdict_gate: str | None = None,
+        verdict_case: str | None = None,
+        verdict_flow_version: str | None = None,
+        settled_at: float | None = None,
     ) -> None:
         if state not in TERMINAL_STATES:
             raise ValueError(f"Invalid terminal state: {state}")
@@ -237,27 +231,23 @@ class DragonflyFactStoreAdapter(FactStoreAdapter):
         def _apply(doc: dict) -> None:
             current = doc.get("state")
             if current in TERMINAL_STATES:
-                raise FactOverwriteError(
-                    f"Domain '{dn}' is already in terminal state '{current}'."
-                )
+                raise FactOverwriteError(f"Domain '{dn}' is already in terminal state '{current}'.")
             doc["state"] = state
             doc["verdict"] = verdict
             doc["verdict_threat"] = verdict_threat
-            doc["verdict_at"] = verdict_at if verdict_at else time.strftime(
-                "%Y-%m-%dT%H:%M:%SZ", time.gmtime(settled_time)
+            doc["verdict_at"] = (
+                verdict_at if verdict_at else time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(settled_time))
             )
             doc["verdict_gate"] = verdict_gate
             doc["verdict_case"] = verdict_case
-            doc["verdict_flow_version"] = (
-                verdict_flow_version if verdict_flow_version else doc.get("flow_version")
-            )
+            doc["verdict_flow_version"] = verdict_flow_version if verdict_flow_version else doc.get("flow_version")
 
         self._update(dn, _apply, settled_at=settled_time)
         if self.metrics:
             self.metrics.increment("settlements")
 
-    def get_expired_domains(self, current_time: float, ttl: float) -> List[str]:
-        return self._client.zrangebyscore(SETTLED_ZSET, "-inf", f"({current_time - ttl}")
+    def get_expired_domains(self, current_time: float, ttl: float) -> list[str]:
+        return cast(list[str], self._client.zrangebyscore(SETTLED_ZSET, "-inf", f"({current_time - ttl}"))
 
     def evict_domain(self, dn: str) -> None:
         dn = self.normalize_dn(dn)
@@ -277,8 +267,9 @@ class DragonflyFactStoreAdapter(FactStoreAdapter):
                     doc_state = json.loads(raw).get("state")
                     if doc_state not in TERMINAL_STATES:
                         logger.warning(
-                            "Evict refused: domain '%s' is '%s' (new enlistment); "
-                            "removing stale index member only.", dn, doc_state,
+                            "Evict refused: domain '%s' is '%s' (new enlistment); removing stale index member only.",
+                            dn,
+                            doc_state,
                         )
                         pipe.multi()
                         pipe.zrem(SETTLED_ZSET, dn)

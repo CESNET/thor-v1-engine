@@ -12,7 +12,6 @@ from thor_engine.engine import Engine, EngineConfig
 from thor_engine.scheduler import DEFAULT_MAX_DISPATCH_BYTES, UnknownFlowVersion
 from thor_engine.store.exceptions import FactStoreError
 
-
 log = logging.getLogger("thor_engine")
 
 
@@ -71,42 +70,57 @@ def _parser() -> argparse.ArgumentParser:
     env = os.environ.get
     parser = argparse.ArgumentParser(prog="thor-engine", description="THOR V1 orchestration engine")
     parser.add_argument(
-        "flows_dir", type=Path, nargs="?", default=env("THOR_FLOWS_DIR"), metavar="FLOWS_DIR",
+        "flows_dir",
+        type=Path,
+        nargs="?",
+        default=env("THOR_FLOWS_DIR"),
+        metavar="FLOWS_DIR",
         help="directory with the compiled flow artifacts, shared by all engine instances; "
         "current.json selects the flow for new domains",
     )
     parser.add_argument(
-        "--flows-refresh", type=float, default=env("THOR_FLOWS_REFRESH_SECONDS", "10"),
+        "--flows-refresh",
+        type=float,
+        default=env("THOR_FLOWS_REFRESH_SECONDS", "10"),
         help="seconds between checks of the flow directory",
     )
     parser.add_argument("--bootstrap-servers", default=env("THOR_KAFKA_BOOTSTRAP_SERVERS", "localhost:9092"))
     parser.add_argument("--group-id", default=env("THOR_KAFKA_GROUP_ID", "thor-engine"))
     parser.add_argument(
-        "--kafka-config", type=Path, default=env("THOR_KAFKA_CONFIG"),
+        "--kafka-config",
+        type=Path,
+        default=env("THOR_KAFKA_CONFIG"),
         help="librdkafka properties file, e.g. security.protocol, sasl.*, ssl.*",
     )
     parser.add_argument(
-        "--dead-letter-topic", default=env("THOR_KAFKA_DEAD_LETTER_TOPIC"),
+        "--dead-letter-topic",
+        default=env("THOR_KAFKA_DEAD_LETTER_TOPIC"),
         help="topic for records that break the message contract; without it they stop the engine",
     )
     parser.add_argument("--store-url", default=env("THOR_STORE_URL", "redis://localhost:6379"))
     parser.add_argument(
-        "--store-timeout", type=float, default=env("THOR_STORE_TIMEOUT_SECONDS", "5"),
+        "--store-timeout",
+        type=float,
+        default=env("THOR_STORE_TIMEOUT_SECONDS", "5"),
         help="seconds to wait for the store before the record is retried",
     )
     parser.add_argument(
-        "--evict-after", type=float, default=env("THOR_EVICT_AFTER_SECONDS", "86400"),
+        "--evict-after",
+        type=float,
+        default=env("THOR_EVICT_AFTER_SECONDS", "86400"),
         help="seconds a finished domain stays in the store; 0 keeps it forever",
     )
     parser.add_argument(
-        "--max-dispatch-bytes", type=int,
+        "--max-dispatch-bytes",
+        type=int,
         default=env("THOR_MAX_DISPATCH_BYTES", str(DEFAULT_MAX_DISPATCH_BYTES)),
         help="a task whose dispatch would be larger is failed instead of sent",
     )
     parser.add_argument("--metrics-host", default=env("THOR_METRICS_HOST"), help="serve /metrics on this address")
     parser.add_argument("--metrics-port", type=int, default=env("THOR_METRICS_PORT", "9100"))
     parser.add_argument(
-        "--log-level", default=env("THOR_LOG_LEVEL", "INFO"),
+        "--log-level",
+        default=env("THOR_LOG_LEVEL", "INFO"),
         choices=("DEBUG", "INFO", "WARNING", "ERROR"),
     )
     return parser

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import os
 import tempfile
 import unittest
@@ -9,7 +10,6 @@ from pathlib import Path
 from unittest.mock import patch
 
 from thor_engine.cli import _parser, main, read_properties
-
 
 EXAMPLE_FLOWS = Path(__file__).resolve().parents[1] / "examples" / "local-dev"
 
@@ -32,7 +32,7 @@ class ReadPropertiesTests(unittest.TestCase):
 
 
 class ParserTests(unittest.TestCase):
-    def parse(self, *argv: str, **env: str):
+    def parse(self, *argv: str, **env: str) -> argparse.Namespace:
         with patch.dict(os.environ, env), redirect_stderr(StringIO()):
             return _parser().parse_args(list(argv))
 

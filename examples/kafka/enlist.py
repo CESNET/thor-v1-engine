@@ -19,20 +19,19 @@ def main() -> int:
 
     domain = sys.argv[1]
     now = utc_timestamp()
+    correlation_id = str(uuid.uuid4())
     envelope = {
         "id": str(uuid.uuid4()),
         "type": "domain.enlist",
         "schema_version": 1,
-        "correlation_id": str(uuid.uuid4()),
+        "correlation_id": correlation_id,
         "domain": domain,
         "occurred_at": now,
         "data": {"origin": "feed:manual", "args": {}},
     }
     producer = Producer(
         {
-            "bootstrap.servers": os.getenv(
-                "THOR_KAFKA_BOOTSTRAP_SERVERS", "localhost:9092"
-            ),
+            "bootstrap.servers": os.getenv("THOR_KAFKA_BOOTSTRAP_SERVERS", "localhost:9092"),
             "partitioner": PARTITIONER,
         }
     )
@@ -40,7 +39,7 @@ def main() -> int:
         ENLIST_TOPIC,
         key=domain.encode("utf-8"),
         value=json.dumps(envelope, ensure_ascii=False, allow_nan=False).encode("utf-8"),
-        headers=[("correlation_id", envelope["correlation_id"].encode("utf-8"))],
+        headers=[("correlation_id", correlation_id.encode("utf-8"))],
     )
     pending = producer.flush(30)
     if pending:

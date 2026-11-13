@@ -71,3 +71,6 @@ and are skipped when it is not up. The end-to-end test uses the real `thor.*`
 topics, so it only runs with `THOR_TEST_E2E=1`, and only while no other engine
 uses the same broker. `THOR_TEST_STORE_URL` and
 `THOR_TEST_KAFKA_BOOTSTRAP_SERVERS` point the tests elsewhere.
+
+Run `uv run pre-commit install` once to check every commit with ruff and
+mypy. `uv run pre-commit run --all-files` checks the whole repository.

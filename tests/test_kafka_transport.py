@@ -109,12 +109,8 @@ class TransportTestCase(unittest.TestCase):
         self.consumer.commit.return_value = []
         self.producer.flush.return_value = 0
 
-        self.producer_patcher = patch(
-            "thor_engine.kafka_transport.Producer", return_value=self.producer
-        )
-        self.consumer_patcher = patch(
-            "thor_engine.kafka_transport.Consumer", return_value=self.consumer
-        )
+        self.producer_patcher = patch("thor_engine.kafka_transport.Producer", return_value=self.producer)
+        self.consumer_patcher = patch("thor_engine.kafka_transport.Consumer", return_value=self.consumer)
         self.producer_patcher.start()
         self.consumer_patcher.start()
         self.addCleanup(self.producer_patcher.stop)
@@ -146,9 +142,7 @@ class TransportTestCase(unittest.TestCase):
         return SimpleNamespace(topics=topics)
 
     @staticmethod
-    def message(
-        envelope: Envelope, *, key: bytes | None = None, partition: int = 1, offset: int = 42
-    ) -> Mock:
+    def message(envelope: Envelope, *, key: bytes | None = None, partition: int = 1, offset: int = 42) -> Mock:
         message = Mock()
         message.error.return_value = None
         message.value.return_value = envelope.to_json_bytes()
@@ -183,9 +177,7 @@ class KafkaTransportTests(TransportTestCase):
     def test_subscribes_to_enlist_and_configured_result_topics(self) -> None:
         self.transport.start()
 
-        self.consumer.subscribe.assert_called_once_with(
-            ["thor.enlist", "thor.result.lex"]
-        )
+        self.consumer.subscribe.assert_called_once_with(["thor.enlist", "thor.result.lex"])
 
     def test_start_rejects_topics_with_different_partition_counts(self) -> None:
         metadata = self.metadata(partition_count=3)
@@ -212,10 +204,17 @@ class KafkaTransportTests(TransportTestCase):
         events: list[str] = []
         self.transport.start()
         self.consumer.poll.return_value = self.message(result_envelope())
-        self.producer.flush.side_effect = lambda _timeout: events.append("flush") or 0
-        self.consumer.commit.side_effect = (
-            lambda **_kwargs: events.append("commit") or []
-        )
+
+        def flush(_timeout: float) -> int:
+            events.append("flush")
+            return 0
+
+        def commit(**_kwargs: object) -> list[object]:
+            events.append("commit")
+            return []
+
+        self.producer.flush.side_effect = flush
+        self.consumer.commit.side_effect = commit
 
         def handler(_record: object) -> None:
             events.append("handler")
@@ -228,9 +227,7 @@ class KafkaTransportTests(TransportTestCase):
 
     def test_invalid_record_key_is_not_committed_and_transport_stops(self) -> None:
         self.transport.start()
-        self.consumer.poll.return_value = self.message(
-            result_envelope(), key=b"another-domain.com"
-        )
+        self.consumer.poll.return_value = self.message(result_envelope(), key=b"another-domain.com")
 
         with self.assertRaisesRegex(KafkaContractError, "does not match"):
             self.transport.process_one(Mock())
@@ -242,9 +239,7 @@ class KafkaTransportTests(TransportTestCase):
 
     def test_invalid_record_is_dead_lettered_and_committed_when_enabled(self) -> None:
         metadata = self.metadata(partition_count=3)
-        metadata.topics["thor.dlq"] = SimpleNamespace(
-            error=None, partitions={0: object()}
-        )
+        metadata.topics["thor.dlq"] = SimpleNamespace(error=None, partitions={0: object()})
         self.producer.list_topics.return_value = metadata
         transport = KafkaTransport(
             KafkaTransportConfig(
@@ -320,7 +315,6 @@ class KafkaTransportTests(TransportTestCase):
             self.transport.process_one(lambda _record: self.transport.publish_dispatch(dispatch_envelope()))
 
         self.consumer.commit.assert_not_called()
-
 
 
 class BatchProcessingTests(TransportTestCase):

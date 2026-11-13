@@ -17,12 +17,11 @@ from collections import OrderedDict, deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, cast
 
 from confluent_kafka import Consumer, KafkaException, Message, Producer, TopicPartition
 
 from thor_engine.metrics import MetricsEndpoint, TransportMetrics
-
 
 ENLIST_TOPIC = "thor.enlist"
 DISPATCH_TOPIC_PREFIX = "thor.dispatch."
@@ -104,9 +103,7 @@ class Envelope:
         try:
             value = json.loads(
                 payload.decode("utf-8"),
-                parse_constant=lambda token: (_ for _ in ()).throw(
-                    ValueError(f"non-JSON numeric constant {token}")
-                ),
+                parse_constant=lambda token: (_ for _ in ()).throw(ValueError(f"non-JSON numeric constant {token}")),
             )
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
             raise KafkaContractError(f"invalid JSON Kafka payload: {exc}") from exc
@@ -249,15 +246,11 @@ class KafkaTransport:
 
     @property
     def input_topics(self) -> tuple[str, ...]:
-        return (ENLIST_TOPIC,) + tuple(
-            f"{RESULT_TOPIC_PREFIX}{service}" for service in self.config.service_names
-        )
+        return (ENLIST_TOPIC,) + tuple(f"{RESULT_TOPIC_PREFIX}{service}" for service in self.config.service_names)
 
     @property
     def output_topics(self) -> tuple[str, ...]:
-        return (FINISH_TOPIC,) + tuple(
-            f"{DISPATCH_TOPIC_PREFIX}{service}" for service in self.config.service_names
-        )
+        return (FINISH_TOPIC,) + tuple(f"{DISPATCH_TOPIC_PREFIX}{service}" for service in self.config.service_names)
 
     @property
     def required_topics(self) -> tuple[str, ...]:
@@ -274,9 +267,7 @@ class KafkaTransport:
             return
         self._validate_topic_partitioning()
         if self.config.metrics_host is not None:
-            self._metrics_endpoint = MetricsEndpoint(
-                self.metrics, self.config.metrics_host, self.config.metrics_port
-            )
+            self._metrics_endpoint = MetricsEndpoint(self.metrics, self.config.metrics_host, self.config.metrics_port)
             self._metrics_endpoint.start()
         self._consumer.subscribe(list(self.input_topics))
         self._started = True
@@ -304,9 +295,7 @@ class KafkaTransport:
             raise ValueError("domain and flow_version must not be empty")
         self._set_active_flow(domain, flow_version)
 
-    def record_late_result_drop(
-        self, envelope: Envelope, *, flow_version: str | None = None
-    ) -> None:
+    def record_late_result_drop(self, envelope: Envelope, *, flow_version: str | None = None) -> None:
         """Count and audit a service result dropped by the engine after halt.
 
         The engine owns terminal-state decisions and must call this at the
@@ -373,9 +362,7 @@ class KafkaTransport:
         if not self._started:
             self.start()
 
-    def _process_messages(
-        self, messages: list[Message], handler: Callable[[KafkaRecord], None]
-    ) -> int:
+    def _process_messages(self, messages: list[Message], handler: Callable[[KafkaRecord], None]) -> int:
         if not messages:
             return 0
         handled: list[tuple[KafkaRecord, float]] = []
@@ -411,9 +398,7 @@ class KafkaTransport:
             )
         for record, elapsed in handled:
             envelope = record.envelope
-            self.metrics.inc(
-                "thor_kafka_events_total", direction="consumed", type=envelope.type, topic=record.topic
-            )
+            self.metrics.inc("thor_kafka_events_total", direction="consumed", type=envelope.type, topic=record.topic)
             self.metrics.observe("thor_event_processing_seconds", elapsed, type=envelope.type)
             if envelope.type == "service.result":
                 self._record_node_latency(envelope)
@@ -430,31 +415,23 @@ class KafkaTransport:
         except UnicodeDecodeError as exc:
             raise KafkaContractError("Kafka record key must be UTF-8") from exc
         if decoded_key != envelope.domain:
-            raise KafkaContractError(
-                f"record key {decoded_key!r} does not match envelope domain {envelope.domain!r}"
-            )
+            raise KafkaContractError(f"record key {decoded_key!r} does not match envelope domain {envelope.domain!r}")
         expected_topic = self._input_topic_for(envelope)
         if message.topic() != expected_topic:
             raise KafkaContractError(
                 f"{envelope.type} for service {envelope.data.get('service')!r} "
                 f"arrived on {message.topic()!r}; expected {expected_topic!r}"
             )
-        return KafkaRecord(
-            envelope=envelope,
-            topic=message.topic(),
-            partition=message.partition(),
-            offset=message.offset(),
-        )
+        topic, partition, offset = _position(message)
+        return KafkaRecord(envelope=envelope, topic=topic, partition=partition, offset=offset)
 
     def _commit(self, messages: list[Message]) -> None:
         next_offsets: dict[tuple[str, int], int] = {}
         for message in messages:
-            next_offsets[(message.topic(), message.partition())] = message.offset() + 1
+            topic, partition_id, offset = _position(message)
+            next_offsets[(topic, partition_id)] = offset + 1
         committed = self._consumer.commit(
-            offsets=[
-                TopicPartition(topic, partition, offset)
-                for (topic, partition), offset in next_offsets.items()
-            ],
+            offsets=[TopicPartition(topic, partition, offset) for (topic, partition), offset in next_offsets.items()],
             asynchronous=False,
         )
         for partition in committed or ():
@@ -529,7 +506,7 @@ class KafkaTransport:
             except BufferError:
                 remaining = self.config.delivery_timeout_seconds - (time.monotonic() - queued_at)
                 if remaining <= 0:
-                    raise KafkaDeliveryError(f"Kafka producer queue remained full for {record['topic']}")
+                    raise KafkaDeliveryError(f"Kafka producer queue remained full for {record['topic']}") from None
                 self._producer.poll(min(0.1, remaining))
 
     def _queue_dead_letter(self, message: Message, error: KafkaContractError) -> None:
@@ -553,8 +530,7 @@ class KafkaTransport:
             "key_base64": _base64_or_none(message.key()),
             "value_base64": _base64_or_none(message.value()),
             "headers": [
-                {"key": key, "value_base64": _base64_or_none(value)}
-                for key, value in (message.headers() or [])
+                {"key": key, "value_base64": _base64_or_none(value)} for key, value in _consumed_headers(message)
             ],
         }
         self._produce(
@@ -568,9 +544,7 @@ class KafkaTransport:
     def _on_dead_letter_delivery(self, error: Any, message: Message) -> None:
         if error is not None:
             self._delivery_error_total += 1
-            self._delivery_errors.append(
-                f"{message.topic()}[{message.partition()}]@{message.offset()}: {error}"
-            )
+            self._delivery_errors.append(f"{message.topic()}[{message.partition()}]@{message.offset()}: {error}")
             self.metrics.inc("thor_kafka_delivery_errors_total", topic=message.topic())
             return
         self.metrics.inc(
@@ -583,16 +557,10 @@ class KafkaTransport:
     def _on_delivery(self, error: Any, message: Message, envelope: Envelope) -> None:
         if error is not None:
             self._delivery_error_total += 1
-            self._delivery_errors.append(
-                f"{message.topic()}[{message.partition()}]@{message.offset()}: {error}"
-            )
-            self.metrics.inc(
-                "thor_kafka_delivery_errors_total", topic=message.topic()
-            )
+            self._delivery_errors.append(f"{message.topic()}[{message.partition()}]@{message.offset()}: {error}")
+            self.metrics.inc("thor_kafka_delivery_errors_total", topic=message.topic())
             if envelope.type == "service.dispatch":
-                self._dispatch_started.pop(
-                    (envelope.domain, envelope.data["node_id"]), None
-                )
+                self._dispatch_started.pop((envelope.domain, envelope.data["node_id"]), None)
             return
 
         self.metrics.inc(
@@ -609,27 +577,20 @@ class KafkaTransport:
             self._remove_active_flow(envelope.domain)
 
     def _validate_correlation_header(self, message: Message, envelope: Envelope) -> None:
-        headers = message.headers() or []
-        if not isinstance(headers, (list, tuple)):
-            headers = []
-        values = [value for key, value in headers if key == _CORRELATION_HEADER]
+        values = [value for key, value in _consumed_headers(message) if key == _CORRELATION_HEADER]
         if len(values) > 1:
             raise KafkaContractError("Kafka record has duplicate correlation_id headers")
         if not values:
             # Older services in the orchestrator branch only propagate the
             # envelope field. Accept that wire format while measuring rollout.
-            self.metrics.inc(
-                "thor_correlation_headers_missing_total", type=envelope.type
-            )
+            self.metrics.inc("thor_correlation_headers_missing_total", type=envelope.type)
             return
         try:
             header_id = values[0].decode("utf-8") if values[0] is not None else None
         except UnicodeDecodeError as exc:
             raise KafkaContractError("correlation_id header must be UTF-8") from exc
         if header_id != envelope.correlation_id:
-            raise KafkaContractError(
-                "Kafka correlation_id header does not match envelope correlation_id"
-            )
+            raise KafkaContractError("Kafka correlation_id header does not match envelope correlation_id")
 
     def _record_node_latency(self, envelope: Envelope) -> None:
         self._expire_dispatches(time.monotonic())
@@ -657,9 +618,7 @@ class KafkaTransport:
                 flow_version=previous,
             )
         self._active_domain_versions[domain] = flow_version
-        self._active_version_counts[flow_version] = (
-            self._active_version_counts.get(flow_version, 0) + 1
-        )
+        self._active_version_counts[flow_version] = self._active_version_counts.get(flow_version, 0) + 1
         self.metrics.set_gauge(
             "thor_domains_active",
             self._active_version_counts[flow_version],
@@ -736,10 +695,7 @@ class KafkaTransport:
         topics = set(self.required_topics)
         missing = sorted(topics - set(metadata.topics))
         if missing:
-            raise RuntimeError(
-                "Kafka topics must be provisioned before engine startup; missing: "
-                + ", ".join(missing)
-            )
+            raise RuntimeError("Kafka topics must be provisioned before engine startup; missing: " + ", ".join(missing))
 
         counts: dict[str, int] = {}
         affinity_topics = set(self.input_topics + self.output_topics)
@@ -756,10 +712,7 @@ class KafkaTransport:
         unique_counts = set(counts.values())
         if len(unique_counts) != 1:
             rendered = ", ".join(f"{topic}={count}" for topic, count in counts.items())
-            raise RuntimeError(
-                "all THOR topics must have the same partition count for domain affinity: "
-                + rendered
-            )
+            raise RuntimeError("all THOR topics must have the same partition count for domain affinity: " + rendered)
 
     def _ensure_open(self) -> None:
         if self._closed:
@@ -813,9 +766,7 @@ def _validate_envelope(value: Mapping[str, Any]) -> None:
     if message_type not in _MESSAGE_TYPES:
         raise KafkaContractError(f"unsupported message type: {value['type']!r}")
     if type(value["schema_version"]) is not int or value["schema_version"] != 1:
-        raise KafkaContractError(
-            f"unsupported schema_version {value['schema_version']!r}; this engine supports V1"
-        )
+        raise KafkaContractError(f"unsupported schema_version {value['schema_version']!r}; this engine supports V1")
     _require_string(value["correlation_id"], "correlation_id")
     _require_string(value["domain"], "domain")
     if "id" in value and value["id"] is not None:
@@ -924,6 +875,17 @@ def _validate_utc_timestamp(value: Any, field_name: str) -> None:
         raise KafkaContractError(f"{field_name} must be an ISO-8601 UTC timestamp") from exc
     if parsed.tzinfo is None or parsed.utcoffset() != timedelta(0):
         raise KafkaContractError(f"{field_name} must be an ISO-8601 UTC timestamp")
+
+
+def _position(message: Message) -> tuple[str, int, int]:
+    """Topic, partition and offset of a consumed message; Kafka always sets them."""
+    return cast(tuple[str, int, int], (message.topic(), message.partition(), message.offset()))
+
+
+def _consumed_headers(message: Message) -> list[tuple[str, bytes | None]]:
+    """Headers of a consumed message; the consumer returns them as a list of byte values."""
+    headers = message.headers() or []
+    return cast(list[tuple[str, bytes | None]], headers if isinstance(headers, (list, tuple)) else [])
 
 
 def _base64_or_none(value: bytes | None) -> str | None:

@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import unittest
+from typing import Any
 from unittest.mock import Mock
 
 from confluent_kafka import KafkaException
-
 from engine_support import staged_flow
+
 from thor_engine.engine import Engine
 from thor_engine.flow import Flow, FlowRegistry
 
@@ -33,7 +34,7 @@ class EngineTests(unittest.TestCase):
         transports: list[FakeTransport] = []
         pending = list(failures)
 
-        def connect() -> tuple[FakeTransport, Mock]:
+        def connect() -> tuple[Any, Mock]:
             transports.append(FakeTransport(pending.pop(0), engine))
             return transports[-1], Mock()
 

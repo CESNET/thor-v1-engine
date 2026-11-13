@@ -14,6 +14,7 @@ import json
 import logging
 from collections import deque
 from collections.abc import Callable, Iterable, Mapping
+from contextlib import suppress
 from typing import Any, Protocol
 
 from thor_engine.conditions import MISSING, evaluate, has_fact, lookup
@@ -26,7 +27,6 @@ from thor_engine.store.exceptions import (
     ReenlistError,
 )
 from thor_engine.store.path_helper import set_by_path
-
 
 log = logging.getLogger(__name__)
 
@@ -41,9 +41,7 @@ DEFAULT_MAX_DISPATCH_BYTES = 900_000
 
 
 class DomainStore(Protocol):
-    def enlist_domain(
-        self, dn: str, origin: str, args: dict, enlisted_at: str, flow_version: str
-    ) -> None: ...
+    def enlist_domain(self, dn: str, origin: str, args: dict, enlisted_at: str, flow_version: str) -> None: ...
 
     def apply_document_update(self, dn: str, update_fn: Callable[[dict], Any]) -> dict: ...
 
@@ -114,7 +112,8 @@ class Scheduler:
         self._emit(steps[0], doc)
 
     def _enlist(self, envelope: Envelope) -> None:
-        try:
+        # A replay, an interrupted enlist or a real re-enlist; the step tells them apart.
+        with suppress(ReenlistError):
             self._store.enlist_domain(
                 envelope.domain,
                 envelope.data["origin"],
@@ -122,8 +121,6 @@ class Scheduler:
                 envelope.occurred_at,
                 self._flows.current.version,
             )
-        except ReenlistError:
-            pass  # a replay, an interrupted enlist or a real re-enlist; the step tells them apart
 
     def _emit(self, step: _Step, doc: dict) -> None:
         envelope = step.record.envelope
@@ -178,9 +175,7 @@ class _Step:
     touches nothing but ``doc`` and its own fields.
     """
 
-    def __init__(
-        self, flow: Flow, doc: dict, record: KafkaRecord, now: str, max_dispatch_bytes: int
-    ) -> None:
+    def __init__(self, flow: Flow, doc: dict, record: KafkaRecord, now: str, max_dispatch_bytes: int) -> None:
         self.flow = flow
         self.doc = doc
         self.record = record
@@ -204,9 +199,7 @@ class _Step:
                 return False
         elif not self._apply_result():
             return False
-        if self.doc["state"] == "running" and not any(
-            entry["status"] == RUNNING for entry in self._settled.values()
-        ):
+        if self.doc["state"] == "running" and not any(entry["status"] == RUNNING for entry in self._settled.values()):
             self._terminate("exhausted", gate=None)
         self._engine["consumed"][self._partition] = self.record.offset
         return True
@@ -249,7 +242,9 @@ class _Step:
         if node is None or node.service != data["service"] or entry.get("status") != RUNNING:
             log.warning(
                 "contract violation: unexpected %s for %s (node is %s), dropped",
-                _describe(envelope), envelope.domain, entry.get("status", "not dispatched"),
+                _describe(envelope),
+                envelope.domain,
+                entry.get("status", "not dispatched"),
             )
             return False
 
@@ -300,7 +295,10 @@ class _Step:
             # trimming its facts. Failing the node lets dependents skip.
             log.warning(
                 "%s for %s needs a %d byte dispatch, limit is %d; failing the node",
-                node.id, self.doc["dn"], size, self._max_dispatch_bytes,
+                node.id,
+                self.doc["dn"],
+                size,
+                self._max_dispatch_bytes,
             )
             self._settle(node, "failed", reason=f"dispatch of {size} bytes exceeds the limit")
             return self._after_settlement(node, ())
@@ -309,6 +307,7 @@ class _Step:
         return []
 
     def _decide(self, gate: Node) -> list[Node]:
+        assert gate.condition is not None and gate.on_pass is not None, "validated when the flow was loaded"
         if evaluate(gate.condition, self.doc):
             self._settle(gate, "done")
             self._terminate("halted", gate=gate)

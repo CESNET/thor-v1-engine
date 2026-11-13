@@ -6,9 +6,9 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 
 from thor_engine.flow import Flow, FlowDirectory, FlowError, FlowRegistry
-
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 
@@ -100,7 +100,8 @@ class FlowTests(unittest.TestCase):
         bad_condition = copy.deepcopy(artifact())
         bad_condition["nodes"][2]["condition"] = {"op": "xor"}
 
-        for broken in (missing_field, bad_condition, [], "flow"):
+        cases: list[Any] = [missing_field, bad_condition, [], "flow"]
+        for broken in cases:
             with self.subTest(broken=broken), self.assertRaises(FlowError):
                 Flow.from_artifact(broken)
 
@@ -183,7 +184,9 @@ class FlowDirectoryTests(unittest.TestCase):
         flows = self.open()
         self.write("v2.json", artifact("v2"))
 
-        self.assertEqual(flows.get("v2").version, "v2")
+        flow = flows.get("v2")
+        assert flow is not None
+        self.assertEqual(flow.version, "v2")
         self.assertIsNone(flows.get("v3"))
         self.assertEqual(flows.current.version, "v1")
 

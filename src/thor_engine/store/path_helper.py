@@ -1,10 +1,12 @@
-from typing import Any, Union
-from .exceptions import FactOverwriteError, FactNotFoundError, InvalidPathError
+from typing import Any
 
-def get_by_path(data: Union[dict, list], path: str) -> Any:
+from .exceptions import FactNotFoundError, FactOverwriteError, InvalidPathError
+
+
+def get_by_path(data: dict | list, path: str) -> Any:
     if not path:
         return data
-    tokens = path.split('.')
+    tokens = path.split(".")
     current = data
     for token in tokens:
         if isinstance(current, dict):
@@ -14,8 +16,8 @@ def get_by_path(data: Union[dict, list], path: str) -> Any:
         elif isinstance(current, list):
             try:
                 idx = int(token)
-            except ValueError:
-                raise InvalidPathError(f"Path '{path}' is invalid: expected list index and got '{token}'.")
+            except ValueError as exc:
+                raise InvalidPathError(f"Path '{path}' is invalid: expected list index and got '{token}'.") from exc
             if idx < 0 or idx >= len(current):
                 raise FactNotFoundError(f"Path '{path}' is invalid: index {idx} is out of range.")
             current = current[idx]
@@ -23,11 +25,12 @@ def get_by_path(data: Union[dict, list], path: str) -> Any:
             raise InvalidPathError(f"Path '{path}' is invalid: can not go through primitives with key '{token}'.")
     return current
 
-def set_by_path(data: Union[dict, list], path: str, value: Any) -> None:
+
+def set_by_path(data: dict | list, path: str, value: Any) -> None:
     if not path:
         raise InvalidPathError("Path can not be empty.")
 
-    tokens = path.split('.')
+    tokens = path.split(".")
     current = data
 
     for i, token in enumerate(tokens[:-1]):
@@ -41,8 +44,8 @@ def set_by_path(data: Union[dict, list], path: str, value: Any) -> None:
         elif isinstance(current, list):
             try:
                 idx = int(token)
-            except ValueError:
-                raise InvalidPathError(f"Path '{path}' is invalid: expected list index and got '{token}'.")
+            except ValueError as exc:
+                raise InvalidPathError(f"Path '{path}' is invalid: expected list index and got '{token}'.") from exc
             if idx < 0 or idx >= len(current):
                 raise InvalidPathError(f"Path '{path}' is invalid: index {idx} is out of range.")
 
@@ -58,12 +61,12 @@ def set_by_path(data: Union[dict, list], path: str, value: Any) -> None:
     elif isinstance(current, list):
         try:
             idx = int(last_token)
-        except ValueError:
-            raise InvalidPathError(f"Path '{path}' is invalid: expected list index and got '{last_token}'.")
+        except ValueError as exc:
+            raise InvalidPathError(f"Path '{path}' is invalid: expected list index and got '{last_token}'.") from exc
         if idx < 0 or idx >= len(current):
             raise InvalidPathError(f"Path '{path}' is invalid: index {idx} is out of range.")
-        
+
         raise FactOverwriteError(f"Fact '{path}' already exists and can not be overwriten.")
-        
+
     else:
         raise InvalidPathError(f"Path '{path}' is invalid: parent key '{last_token}' is primitive.")

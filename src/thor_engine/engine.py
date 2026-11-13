@@ -18,7 +18,6 @@ from thor_engine.kafka_transport import KafkaDeliveryError, KafkaTransport, Kafk
 from thor_engine.scheduler import DEFAULT_MAX_DISPATCH_BYTES, Scheduler
 from thor_engine.store import DragonflyFactStoreAdapter, StaleDomainEvictor
 
-
 log = logging.getLogger(__name__)
 
 # Outages worth waiting out. Anything else is a bug or a misconfiguration

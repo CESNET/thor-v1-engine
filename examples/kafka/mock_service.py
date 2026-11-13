@@ -13,13 +13,12 @@ import argparse
 import json
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from confluent_kafka import Consumer, KafkaError, Producer, TopicPartition
 
 from thor_engine.flow import Flow
 from thor_engine.kafka_transport import PARTITIONER, utc_timestamp
-
 
 BOOTSTRAP_SERVERS = os.getenv("THOR_KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")
 BATCH_SIZE = 64
@@ -99,21 +98,20 @@ def main() -> None:
             for message in messages:
                 if message is None:
                     continue
-                if message.error() is not None:
-                    if message.error().code() == KafkaError._PARTITION_EOF:
+                error = message.error()
+                if error is not None:
+                    if error.code() == KafkaError._PARTITION_EOF:
                         continue
-                    raise RuntimeError(f"Kafka consume failed: {message.error()}")
+                    raise RuntimeError(f"Kafka consume failed: {error}")
 
-                dispatch = json.loads(message.value().decode("utf-8"))
+                dispatch = json.loads((message.value() or b"").decode("utf-8"))
                 if dispatch.get("type") != "service.dispatch":
                     raise ValueError("mock service received a non-dispatch message")
                 domain = dispatch["domain"]
                 if message.key() != domain.encode("utf-8"):
                     raise ValueError("dispatch Kafka key does not match envelope domain")
-                headers = message.headers() or []
-                correlation_headers = [
-                    value for key, value in headers if key == "correlation_id"
-                ]
+                headers = cast(list[tuple[str, bytes]], message.headers() or [])
+                correlation_headers = [value for key, value in headers if key == "correlation_id"]
                 if correlation_headers and (
                     len(correlation_headers) != 1
                     or correlation_headers[0] != dispatch["correlation_id"].encode("utf-8")
@@ -141,13 +139,12 @@ def main() -> None:
                 delivery_errors.clear()
                 raise RuntimeError(f"mock service results were not delivered: {errors}")
 
-            highest_offsets = {}
+            highest_offsets: dict[tuple[str, int], int] = {}
             for message, _dispatch in dispatches:
-                key = (message.topic(), message.partition())
-                highest_offsets[key] = message.offset() + 1
+                key = (cast(str, message.topic()), cast(int, message.partition()))
+                highest_offsets[key] = cast(int, message.offset()) + 1
             offsets = [
-                TopicPartition(topic, partition, offset)
-                for (topic, partition), offset in highest_offsets.items()
+                TopicPartition(topic, partition, offset) for (topic, partition), offset in highest_offsets.items()
             ]
             committed = consumer.commit(offsets=offsets, asynchronous=False)
             if any(partition.error is not None for partition in committed or ()):

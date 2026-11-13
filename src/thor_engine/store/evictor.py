@@ -1,19 +1,19 @@
-import time
 import logging
 import threading
-from typing import Optional
+import time
+
 from .adapter import FactStoreAdapter
 
 logger = logging.getLogger("thor_store.evictor")
 
+
 class StaleDomainEvictor:
-    
-    def __init__(self, adapter: FactStoreAdapter, ttl: float, check_interval: float = 1.0):
+    def __init__(self, adapter: FactStoreAdapter, ttl: float, check_interval: float = 1.0) -> None:
         self.adapter = adapter
         self.ttl = ttl
         self.check_interval = check_interval
         self._stop_event = threading.Event()
-        self._thread: Optional[threading.Thread] = None
+        self._thread: threading.Thread | None = None
 
     def start(self) -> None:
         if self._thread is not None:

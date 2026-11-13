@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import unittest
 
-from engine_support import MemoryStore, Records, RecordingOutputs, artifact, gate, staged_flow, task
-from thor_engine.flow import Flow, FlowRegistry
-from thor_engine.scheduler import Scheduler, UnknownFlowVersion
+from engine_support import MemoryStore, RecordingOutputs, Records, artifact, gate, staged_flow, task
 
+from thor_engine.flow import Flow, FlowRegistry
+from thor_engine.kafka_transport import KafkaRecord
+from thor_engine.scheduler import Scheduler, UnknownFlowVersion
 
 NOW = "2026-08-19T09:30:05Z"
 
@@ -20,7 +21,7 @@ class SchedulerTestCase(unittest.TestCase):
         self.scheduler = Scheduler(self.flows, self.store, self.outputs, clock=lambda: NOW)
         self.records = Records()
 
-    def handle(self, *records) -> None:
+    def handle(self, *records: KafkaRecord) -> None:
         for record in records:
             self.scheduler.handle(record)
 

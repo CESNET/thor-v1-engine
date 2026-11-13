@@ -19,8 +19,8 @@ from pathlib import Path
 
 from confluent_kafka import Consumer, KafkaException, Producer, TopicPartition
 from confluent_kafka.admin import AdminClient, NewTopic
-
 from store_support import create_test_adapter
+
 from thor_engine.flow import Flow, FlowRegistry
 from thor_engine.kafka_transport import (
     DISPATCH_TOPIC_PREFIX,
@@ -34,7 +34,6 @@ from thor_engine.kafka_transport import (
     utc_timestamp,
 )
 from thor_engine.scheduler import Scheduler
-
 
 BOOTSTRAP = os.environ.get("THOR_TEST_KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")
 FLOW = Path(__file__).resolve().parents[1] / "examples" / "local-dev" / "flow.json"
@@ -59,7 +58,7 @@ def _ensure_topics(admin: AdminClient, topics: tuple[str, ...]) -> None:
         for topic in topics
         if topic not in existing
     ]
-    for future in (admin.create_topics(missing).values() if missing else ()):
+    for future in admin.create_topics(missing).values() if missing else ():
         future.result(timeout=30)
 
 
@@ -68,7 +67,9 @@ def _end_offsets(topics: list[str]) -> list[TopicPartition]:
     try:
         metadata = probe.list_topics(timeout=10)
         return [
-            TopicPartition(topic, partition, probe.get_watermark_offsets(TopicPartition(topic, partition), timeout=10)[1])
+            TopicPartition(
+                topic, partition, probe.get_watermark_offsets(TopicPartition(topic, partition), timeout=10)[1]
+            )
             for topic in topics
             for partition in metadata.topics[topic].partitions
         ]

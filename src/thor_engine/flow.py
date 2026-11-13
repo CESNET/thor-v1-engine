@@ -14,7 +14,6 @@ from typing import Any
 
 from thor_engine.conditions import ConditionError, validate
 
-
 log = logging.getLogger(__name__)
 
 ARTIFACT_SCHEMA_VERSION = 1
@@ -148,11 +147,7 @@ class Flow:
 
         fact_waiters = _group((key, node.id) for node in nodes.values() for key in node.wait_for_facts)
         producers = {
-            key: frozenset(
-                node.id
-                for node in nodes.values()
-                if any(related(key, output) for output in node.outputs)
-            )
+            key: frozenset(node.id for node in nodes.values() if any(related(key, output) for output in node.outputs))
             for key in fact_waiters
         }
         return cls(
@@ -160,15 +155,10 @@ class Flow:
             digest=hashlib.sha256(json.dumps(artifact, sort_keys=True).encode()).hexdigest(),
             nodes=nodes,
             _fact_waiters=fact_waiters,
-            _settle_waiters=_group(
-                (dep, node.id) for node in nodes.values() for dep in node.wait_for_settled
-            ),
+            _settle_waiters=_group((dep, node.id) for node in nodes.values() for dep in node.wait_for_settled),
             _producers=producers,
             _consumers=_group(
-                (producer, waiter)
-                for key, ids in producers.items()
-                for producer in ids
-                for waiter in fact_waiters[key]
+                (producer, waiter) for key, ids in producers.items() for producer in ids for waiter in fact_waiters[key]
             ),
         )
 
@@ -181,9 +171,7 @@ class Flow:
         paths = tuple(paths)
         ids = chain(
             chain.from_iterable(
-                waiters
-                for key, waiters in self._fact_waiters.items()
-                if any(related(key, path) for path in paths)
+                waiters for key, waiters in self._fact_waiters.items() if any(related(key, path) for path in paths)
             ),
             chain.from_iterable(self._settle_waiters.get(node_id, ()) for node_id in settled),
         )

@@ -5,8 +5,9 @@ from __future__ import annotations
 import time
 import unittest
 
-from engine_support import Records, RecordingOutputs, staged_flow
+from engine_support import RecordingOutputs, Records, staged_flow
 from store_support import create_test_adapter
+
 from thor_engine.flow import Flow, FlowRegistry
 from thor_engine.scheduler import Scheduler
 
@@ -16,9 +17,7 @@ class SchedulerOnDragonflyTests(unittest.TestCase):
         self.store = create_test_adapter()
         self.addCleanup(self.store.close)
         self.outputs = RecordingOutputs()
-        self.scheduler = Scheduler(
-            FlowRegistry.of([Flow.from_artifact(staged_flow())]), self.store, self.outputs
-        )
+        self.scheduler = Scheduler(FlowRegistry.of([Flow.from_artifact(staged_flow())]), self.store, self.outputs)
         self.records = Records()
 
     def test_domain_runs_to_a_verdict_and_is_indexed_for_eviction(self) -> None:

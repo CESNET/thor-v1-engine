@@ -4,7 +4,6 @@ import unittest
 
 from thor_engine.conditions import ConditionError, evaluate, validate
 
-
 DOCUMENT = {
     "lex_score": 0.92,
     "label": "malicious",
