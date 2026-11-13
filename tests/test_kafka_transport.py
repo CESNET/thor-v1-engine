@@ -88,7 +88,7 @@ class EnvelopeTests(unittest.TestCase):
             Envelope.from_json_bytes(json.dumps(payload).encode("utf-8"))
 
 
-class KafkaTransportTests(unittest.TestCase):
+class TransportTestCase(unittest.TestCase):
     def setUp(self) -> None:
         self.producer = Mock()
         self.consumer = Mock()
@@ -133,16 +133,27 @@ class KafkaTransportTests(unittest.TestCase):
         return SimpleNamespace(topics=topics)
 
     @staticmethod
-    def message(envelope: Envelope, *, key: bytes | None = None) -> Mock:
+    def message(
+        envelope: Envelope, *, key: bytes | None = None, partition: int = 1, offset: int = 42
+    ) -> Mock:
         message = Mock()
         message.error.return_value = None
         message.value.return_value = envelope.to_json_bytes()
         message.key.return_value = key if key is not None else envelope.domain.encode("utf-8")
+        message.headers.return_value = []
         message.topic.return_value = "thor.result.lex"
-        message.partition.return_value = 1
-        message.offset.return_value = 42
+        message.partition.return_value = partition
+        message.offset.return_value = offset
         return message
 
+    def committed_offsets(self) -> list[tuple[str, int, int]]:
+        self.consumer.commit.assert_called_once()
+        call = self.consumer.commit.call_args.kwargs
+        self.assertFalse(call["asynchronous"])
+        return [(tp.topic, tp.partition, tp.offset) for tp in call["offsets"]]
+
+
+class KafkaTransportTests(TransportTestCase):
     def test_subscribes_to_enlist_and_configured_result_topics(self) -> None:
         self.transport.start()
 
@@ -187,10 +198,7 @@ class KafkaTransportTests(unittest.TestCase):
         self.assertTrue(self.transport.process_one(handler))
 
         self.assertEqual(events, ["handler", "flush", "commit"])
-        self.consumer.commit.assert_called_once_with(
-            message=self.consumer.poll.return_value,
-            asynchronous=False,
-        )
+        self.assertEqual(self.committed_offsets(), [("thor.result.lex", 1, 43)])
 
     def test_invalid_record_key_is_not_committed_and_transport_stops(self) -> None:
         self.transport.start()
@@ -229,7 +237,7 @@ class KafkaTransportTests(unittest.TestCase):
         call = self.producer.produce.call_args.kwargs
         self.assertEqual(call["topic"], "thor.dlq")
         self.assertEqual(json.loads(call["value"])["source"]["offset"], 42)
-        self.consumer.commit.assert_called_once_with(message=message, asynchronous=False)
+        self.assertEqual(self.committed_offsets(), [("thor.result.lex", 1, 43)])
 
     def test_record_exposes_stable_broker_idempotency_key(self) -> None:
         self.transport.start()
@@ -249,6 +257,73 @@ class KafkaTransportTests(unittest.TestCase):
             self.transport.process_one(lambda _record: self.transport.publish_dispatch(dispatch_envelope()))
 
         self.consumer.commit.assert_not_called()
+
+
+
+class BatchProcessingTests(TransportTestCase):
+    def test_batch_is_flushed_and_committed_once_at_the_highest_offsets(self) -> None:
+        self.transport.start()
+        self.consumer.consume.return_value = [
+            self.message(result_envelope(), partition=0, offset=7),
+            self.message(result_envelope(), partition=1, offset=3),
+            self.message(result_envelope(), partition=0, offset=8),
+        ]
+        handled: list[str] = []
+
+        consumed = self.transport.process_batch(lambda record: handled.append(record.idempotency_key))
+
+        self.assertEqual(consumed, 3)
+        self.assertEqual(len(handled), 3)
+        self.producer.flush.assert_called_once()
+        self.assertEqual(
+            sorted(self.committed_offsets()),
+            [("thor.result.lex", 0, 9), ("thor.result.lex", 1, 4)],
+        )
+        self.consumer.consume.assert_called_once_with(num_messages=500, timeout=1.0)
+
+    def test_failure_inside_a_batch_commits_nothing(self) -> None:
+        self.transport.start()
+        self.consumer.consume.return_value = [
+            self.message(result_envelope(), offset=1),
+            self.message(result_envelope(), offset=2),
+        ]
+        calls: list[int] = []
+
+        def handler(record: object) -> None:
+            calls.append(1)
+            if len(calls) == 2:
+                raise RuntimeError("store unavailable")
+
+        with self.assertRaisesRegex(RuntimeError, "store unavailable"):
+            self.transport.process_batch(handler)
+
+        self.consumer.commit.assert_not_called()
+        with self.assertRaisesRegex(RuntimeError, "recreate it to replay"):
+            self.transport.process_batch(handler)
+
+    def test_invalid_records_are_dead_lettered_alongside_valid_ones(self) -> None:
+        metadata = self.metadata(partition_count=3)
+        metadata.topics["thor.dlq"] = SimpleNamespace(error=None, partitions={0: object()})
+        self.producer.list_topics.return_value = metadata
+        transport = KafkaTransport(
+            KafkaTransportConfig(
+                bootstrap_servers="localhost:9092",
+                group_id="thor-tests",
+                service_names=("lex",),
+                dead_letter_topic="thor.dlq",
+            )
+        )
+        self.consumer.consume.return_value = [
+            self.message(result_envelope(), key=b"forged.com", offset=5),
+            self.message(result_envelope(), offset=6),
+        ]
+        handler = Mock()
+
+        self.assertEqual(transport.process_batch(handler), 2)
+
+        handler.assert_called_once()
+        self.assertEqual(self.producer.produce.call_args.kwargs["topic"], "thor.dlq")
+        self.assertEqual(self.committed_offsets(), [("thor.result.lex", 1, 7)])
 
 
 if __name__ == "__main__":

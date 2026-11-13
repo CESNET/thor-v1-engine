@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from confluent_kafka import Consumer, KafkaException, Message, Producer
+from confluent_kafka import Consumer, KafkaException, Message, Producer, TopicPartition
 
 from thor_engine.metrics import MetricsEndpoint, TransportMetrics
 
@@ -135,6 +135,7 @@ class KafkaTransportConfig:
     producer_options: Mapping[str, Any] = field(default_factory=dict)
     consumer_options: Mapping[str, Any] = field(default_factory=dict)
     poll_timeout_seconds: float = 1.0
+    max_batch_size: int = 500
     metadata_timeout_seconds: float = 10.0
     delivery_timeout_seconds: float = 30.0
     dead_letter_topic: str | None = None
@@ -148,6 +149,8 @@ class KafkaTransportConfig:
             raise ValueError("group_id must not be empty")
         if self.poll_timeout_seconds <= 0:
             raise ValueError("poll_timeout_seconds must be positive")
+        if self.max_batch_size < 1:
+            raise ValueError("max_batch_size must be positive")
         if self.metadata_timeout_seconds <= 0 or self.delivery_timeout_seconds <= 0:
             raise ValueError("Kafka timeouts must be positive")
         if self.metrics_host is not None and not self.metrics_host.strip():
@@ -333,89 +336,135 @@ class KafkaTransport:
         resulting dispatch/finish messages using this transport. It must return
         only after its synchronous store writes have been acknowledged.
         """
+        self._ensure_started()
+        message = self._consumer.poll(self.config.poll_timeout_seconds)
+        if message is None:
+            return False
+        return self._process_messages([message], handler) > 0
+
+    def process_batch(self, handler: Callable[[KafkaRecord], None]) -> int:
+        """Process up to ``max_batch_size`` records; return how many were consumed.
+
+        Outputs are flushed and offsets committed once for the whole batch,
+        which removes two broker round trips per record. A failure anywhere
+        leaves the entire batch uncommitted, so the handler must be idempotent
+        per record (see :attr:`KafkaRecord.idempotency_key`).
+        """
+        self._ensure_started()
+        messages = self._consumer.consume(
+            num_messages=self.config.max_batch_size,
+            timeout=self.config.poll_timeout_seconds,
+        )
+        return self._process_messages(messages, handler)
+
+    def run(self, handler: Callable[[KafkaRecord], None], stop: Callable[[], bool]) -> None:
+        """Consume batches until ``stop`` returns true. Exceptions intentionally escape."""
+        self._ensure_started()
+        while not stop():
+            self.process_batch(handler)
+
+    def _ensure_started(self) -> None:
         self._ensure_open()
         if not self._started:
             self.start()
 
-        message = self._consumer.poll(self.config.poll_timeout_seconds)
-        if message is None:
-            return False
-        if message.error() is not None:
-            raise KafkaException(message.error())
-
+    def _process_messages(
+        self, messages: list[Message], handler: Callable[[KafkaRecord], None]
+    ) -> int:
+        if not messages:
+            return 0
+        handled: list[tuple[KafkaRecord, float]] = []
+        dead_lettered = 0
         try:
-            envelope = Envelope.from_json_bytes(message.value())
-            self._validate_correlation_header(message, envelope)
-            key = message.key()
-            if key is None:
-                raise KafkaContractError("Kafka record key is required")
-            try:
-                decoded_key = key.decode("utf-8")
-            except UnicodeDecodeError as exc:
-                raise KafkaContractError("Kafka record key must be UTF-8") from exc
-            if decoded_key != envelope.domain:
-                raise KafkaContractError(
-                    f"record key {decoded_key!r} does not match envelope domain {envelope.domain!r}"
-                )
-            expected_topic = self._input_topic_for(envelope)
-            if message.topic() != expected_topic:
-                raise KafkaContractError(
-                    f"{envelope.type} for service {envelope.data.get('service')!r} "
-                    f"arrived on {message.topic()!r}; expected {expected_topic!r}"
-                )
-
-            record = KafkaRecord(
-                envelope=envelope,
-                topic=message.topic(),
-                partition=message.partition(),
-                offset=message.offset(),
-            )
-        except KafkaContractError as exc:
-            self._dead_letter_invalid_record(message, exc)
-            return True
-
-        try:
-            handler_started = time.monotonic()
-            terminal_version = (
-                self._terminal_version_for(envelope.domain)
-                if envelope.type == "service.result"
-                else None
-            )
-            if terminal_version is not None:
-                self.record_late_result_drop(envelope, flow_version=terminal_version)
-            else:
-                handler(record)
+            for message in messages:
+                if message.error() is not None:
+                    raise KafkaException(message.error())
+                try:
+                    record = self._decode(message)
+                except KafkaContractError as exc:
+                    self._queue_dead_letter(message, exc)
+                    dead_lettered += 1
+                    continue
+                started = time.monotonic()
+                self._dispatch_to_handler(record, handler)
+                handled.append((record, time.monotonic() - started))
             self.flush()
-            committed = self._consumer.commit(message=message, asynchronous=False)
-            for partition in committed or ():
-                if partition.error is not None:
-                    raise KafkaException(partition.error)
-            self.metrics.inc(
-                "thor_kafka_events_total",
-                direction="consumed",
-                type=envelope.type,
-                topic=message.topic(),
-            )
-            self.metrics.observe(
-                "thor_event_processing_seconds",
-                time.monotonic() - handler_started,
-                type=envelope.type,
-            )
-            if envelope.type == "service.result":
-                self._record_node_latency(envelope)
-            return True
+            self._commit(messages)
         except Exception:
             # Do not let a caller continue to a later offset in this partition:
             # committing it could implicitly commit this failed record too.
             self._poisoned = True
             raise
 
-    def run(self, handler: Callable[[KafkaRecord], None], stop: Callable[[], bool]) -> None:
-        """Poll until ``stop`` returns true. Exceptions intentionally escape."""
-        if not self._started:
-            self.start()
-        while not stop():
-            self.process_one(handler)
+        if dead_lettered:
+            self.metrics.inc(
+                "thor_kafka_events_total",
+                dead_lettered,
+                direction="dead_lettered",
+                type="invalid",
+                topic=self.config.dead_letter_topic,
+            )
+        for record, elapsed in handled:
+            envelope = record.envelope
+            self.metrics.inc(
+                "thor_kafka_events_total", direction="consumed", type=envelope.type, topic=record.topic
+            )
+            self.metrics.observe("thor_event_processing_seconds", elapsed, type=envelope.type)
+            if envelope.type == "service.result":
+                self._record_node_latency(envelope)
+        return len(messages)
+
+    def _decode(self, message: Message) -> KafkaRecord:
+        envelope = Envelope.from_json_bytes(message.value())
+        self._validate_correlation_header(message, envelope)
+        key = message.key()
+        if key is None:
+            raise KafkaContractError("Kafka record key is required")
+        try:
+            decoded_key = key.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise KafkaContractError("Kafka record key must be UTF-8") from exc
+        if decoded_key != envelope.domain:
+            raise KafkaContractError(
+                f"record key {decoded_key!r} does not match envelope domain {envelope.domain!r}"
+            )
+        expected_topic = self._input_topic_for(envelope)
+        if message.topic() != expected_topic:
+            raise KafkaContractError(
+                f"{envelope.type} for service {envelope.data.get('service')!r} "
+                f"arrived on {message.topic()!r}; expected {expected_topic!r}"
+            )
+        return KafkaRecord(
+            envelope=envelope,
+            topic=message.topic(),
+            partition=message.partition(),
+            offset=message.offset(),
+        )
+
+    def _dispatch_to_handler(self, record: KafkaRecord, handler: Callable[[KafkaRecord], None]) -> None:
+        envelope = record.envelope
+        terminal_version = (
+            self._terminal_version_for(envelope.domain) if envelope.type == "service.result" else None
+        )
+        if terminal_version is not None:
+            self.record_late_result_drop(envelope, flow_version=terminal_version)
+        else:
+            handler(record)
+
+    def _commit(self, messages: list[Message]) -> None:
+        next_offsets: dict[tuple[str, int], int] = {}
+        for message in messages:
+            next_offsets[(message.topic(), message.partition())] = message.offset() + 1
+        committed = self._consumer.commit(
+            offsets=[
+                TopicPartition(topic, partition, offset)
+                for (topic, partition), offset in next_offsets.items()
+            ],
+            asynchronous=False,
+        )
+        for partition in committed or ():
+            if partition.error is not None:
+                raise KafkaException(partition.error)
 
     def flush(self) -> None:
         """Wait for queued outputs and raise if any delivery failed."""
@@ -466,28 +515,30 @@ class KafkaTransport:
         allowed = set(self.output_topics)
         if topic not in allowed:
             raise KafkaContractError(f"topic {topic!r} is not a configured engine output")
+        self._produce(
+            topic=topic,
+            key=envelope.domain.encode("utf-8"),
+            value=envelope.to_json_bytes(),
+            headers=[(_CORRELATION_HEADER, envelope.correlation_id.encode("utf-8"))],
+            on_delivery=lambda error, message: self._on_delivery(error, message, envelope),
+        )
+
+    def _produce(self, **record: Any) -> None:
+        """Queue one record, waiting for room while the producer queue is full."""
         queued_at = time.monotonic()
         while True:
             try:
-                self._producer.produce(
-                    topic=topic,
-                    key=envelope.domain.encode("utf-8"),
-                    value=envelope.to_json_bytes(),
-                    headers=[(_CORRELATION_HEADER, envelope.correlation_id.encode("utf-8"))],
-                    on_delivery=lambda error, message: self._on_delivery(
-                        error, message, envelope
-                    ),
-                )
+                self._producer.produce(**record)
                 self._producer.poll(0)
                 return
             except BufferError:
                 remaining = self.config.delivery_timeout_seconds - (time.monotonic() - queued_at)
                 if remaining <= 0:
-                    raise KafkaDeliveryError("Kafka producer queue remained full")
+                    raise KafkaDeliveryError(f"Kafka producer queue remained full for {record['topic']}")
                 self._producer.poll(min(0.1, remaining))
 
-    def _dead_letter_invalid_record(self, message: Message, error: KafkaContractError) -> None:
-        """Publish an invalid input to the DLQ before committing its offset.
+    def _queue_dead_letter(self, message: Message, error: KafkaContractError) -> None:
+        """Queue an invalid input for the DLQ; it is committed with its batch.
 
         Only validation failures are eligible.  Handler failures may have
         already changed the engine store, so moving them to a DLQ here could
@@ -496,7 +547,6 @@ class KafkaTransport:
         """
         topic = self.config.dead_letter_topic
         if topic is None:
-            self._poisoned = True
             raise error
         payload = {
             "source": {
@@ -512,39 +562,13 @@ class KafkaTransport:
                 for key, value in (message.headers() or [])
             ],
         }
-        queued_at = time.monotonic()
-        while True:
-            try:
-                self._producer.produce(
-                    topic=topic,
-                    key=message.key(),
-                    value=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
-                    headers=[("thor_dlq", b"validation_error")],
-                    on_delivery=self._on_dead_letter_delivery,
-                )
-                self._producer.poll(0)
-                break
-            except BufferError:
-                remaining = self.config.delivery_timeout_seconds - (time.monotonic() - queued_at)
-                if remaining <= 0:
-                    self._poisoned = True
-                    raise KafkaDeliveryError("Kafka producer queue remained full while writing DLQ")
-                self._producer.poll(min(0.1, remaining))
-        try:
-            self.flush()
-            committed = self._consumer.commit(message=message, asynchronous=False)
-            for partition in committed or ():
-                if partition.error is not None:
-                    raise KafkaException(partition.error)
-            self.metrics.inc(
-                "thor_kafka_events_total",
-                direction="dead_lettered",
-                type="invalid",
-                topic=topic,
-            )
-        except Exception:
-            self._poisoned = True
-            raise
+        self._produce(
+            topic=topic,
+            key=message.key(),
+            value=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
+            headers=[("thor_dlq", b"validation_error")],
+            on_delivery=self._on_dead_letter_delivery,
+        )
 
     def _on_dead_letter_delivery(self, error: Any, message: Message) -> None:
         if error is not None:
