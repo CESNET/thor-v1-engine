@@ -3,6 +3,8 @@ import threading
 import time
 import unittest
 
+import redis
+
 from thor_engine.store.evictor import StaleDomainEvictor
 from thor_engine.store.exceptions import (
     DomainNotEnlistedError,
@@ -300,6 +302,23 @@ class TestDragonflyFactStoreAdapter(unittest.TestCase):
 
         self.adapter.enlist_domain("never-settled.com", "feed", {}, "now", "v1")
         self.assertEqual(self.adapter.get_expired_domains(10000.0, 60.0), [dn])
+
+    def test_terminal_document_update_is_indexed_for_eviction(self):
+        dn = "terminal-via-update.com"
+        self.adapter.enlist_domain(dn, "feed", {}, "now", "v1")
+
+        self.adapter.apply_document_update(dn, lambda doc: doc.update(state="exhausted"))
+        self.adapter.apply_document_update(dn, lambda doc: doc.update(verdict_threat=None))
+
+        self.assertEqual(self.adapter.get_expired_domains(time.time() + 61, 60.0), [dn])
+
+    def test_store_key_matches_document_key(self):
+        self.adapter.enlist_domain(" Mixed.Example.COM ", "feed", {}, "now", "v1")
+
+        key = self.adapter.store_key(" Mixed.Example.COM ")
+
+        self.assertEqual(key, "thor:domain:mixed.example.com")
+        self.assertTrue(redis.Redis.from_url(TEST_URL).exists(key))
 
     def test_evict_domain_terminal_cleanup_and_reenlist(self):
         dn = "evict-me.com"

@@ -6,7 +6,7 @@ from typing import Any, Callable, List, Optional, Union
 import redis
 from redis.exceptions import WatchError
 
-from .adapter import FactStoreAdapter
+from .adapter import DOMAIN_KEY_PREFIX, FactStoreAdapter
 from .exceptions import (
     DomainNotEnlistedError,
     FactOverwriteError,
@@ -18,13 +18,15 @@ from .path_helper import get_by_path, set_by_path
 
 logger = logging.getLogger("thor_store.dragonfly_adapter")
 
-DOMAIN_KEY_PREFIX = "thor:domain:"
-
 SETTLED_ZSET = "thor:settled_domains"
 
 TERMINAL_STATES = frozenset({"halted", "exhausted"})
 
 TERMINAL_NODE_STATES = frozenset({"done", "failed", "skipped"})
+
+
+def _dumps(doc: dict) -> str:
+    return json.dumps(doc, separators=(",", ":"), ensure_ascii=False)
 
 
 class DragonflyFactStoreAdapter(FactStoreAdapter):
@@ -34,12 +36,21 @@ class DragonflyFactStoreAdapter(FactStoreAdapter):
         url: str = "redis://localhost:6379",
         metrics: Optional[MetricsCollector] = None,
         client: Optional[redis.Redis] = None,
+        timeout: float = 5.0,
     ) -> None:
         super().__init__(metrics)
         if client is not None:
             self._client = client
         else:
-            self._client = redis.Redis.from_url(url, decode_responses=True)
+            # Without timeouts a network partition blocks the engine forever
+            # instead of failing the record and letting Kafka replay it.
+            self._client = redis.Redis.from_url(
+                url,
+                decode_responses=True,
+                socket_timeout=timeout,
+                socket_connect_timeout=timeout,
+                health_check_interval=30,
+            )
         try:
             self._client.ping()
         except redis.RedisError as exc:
@@ -63,8 +74,13 @@ class DragonflyFactStoreAdapter(FactStoreAdapter):
         self,
         dn: str,
         update_fn: Callable[[dict], None],
-        extra: Optional[Callable[[Any], None]] = None,
+        settled_at: Optional[float] = None,
     ) -> dict:
+        """Read-modify-write one document under WATCH.
+
+        A document that becomes terminal in this update is indexed for
+        eviction in the same transaction, whichever API made it terminal.
+        """
         key = self._domain_key(dn)
         with self._client.pipeline() as pipe:
             while True:
@@ -74,11 +90,13 @@ class DragonflyFactStoreAdapter(FactStoreAdapter):
                     if raw is None:
                         raise DomainNotEnlistedError(f"Domain '{dn}' is not enlisted.")
                     doc = json.loads(raw)
+                    was_terminal = doc.get("state") in TERMINAL_STATES
                     update_fn(doc)
                     pipe.multi()
-                    pipe.set(key, json.dumps(doc))
-                    if extra is not None:
-                        extra(pipe)
+                    pipe.set(key, _dumps(doc))
+                    if not was_terminal and doc.get("state") in TERMINAL_STATES:
+                        score = settled_at if settled_at is not None else time.time()
+                        pipe.zadd(SETTLED_ZSET, {dn: score})
                     pipe.execute()
                     return doc
                 except WatchError:
@@ -105,7 +123,7 @@ class DragonflyFactStoreAdapter(FactStoreAdapter):
             "verdict_case": None,
             "verdict_flow_version": None,
         }
-        if not self._client.set(self._domain_key(dn), json.dumps(doc), nx=True):
+        if not self._client.set(self._domain_key(dn), _dumps(doc), nx=True):
             if self.metrics:
                 self.metrics.increment("re_enlistment_rejected")
             raise ReenlistError(f"Domain '{dn}' is already enlisted.")
@@ -244,10 +262,7 @@ class DragonflyFactStoreAdapter(FactStoreAdapter):
                 verdict_flow_version if verdict_flow_version else doc.get("flow_version")
             )
 
-        def _index(pipe) -> None:
-            pipe.zadd(SETTLED_ZSET, {dn: settled_time})
-
-        self._update(dn, _apply, extra=_index)
+        self._update(dn, _apply, settled_at=settled_time)
         if self.metrics:
             self.metrics.increment("settlements")
 

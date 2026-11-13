@@ -7,6 +7,8 @@ from .path_helper import set_by_path
 
 logger = logging.getLogger("thor_store.adapter")
 
+DOMAIN_KEY_PREFIX = "thor:domain:"
+
 
 class FactStoreAdapter(ABC):
 
@@ -16,6 +18,11 @@ class FactStoreAdapter(ABC):
     @staticmethod
     def normalize_dn(dn: str) -> str:
         return dn.strip().lower()
+
+    @classmethod
+    def store_key(cls, dn: str) -> str:
+        """Key of the domain document, as published in domain.finish."""
+        return f"{DOMAIN_KEY_PREFIX}{cls.normalize_dn(dn)}"
 
     @abstractmethod
     def enlist_domain(self, dn: str, origin: str, args: dict, enlisted_at: str, flow_version: str) -> None:

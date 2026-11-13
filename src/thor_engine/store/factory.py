@@ -20,6 +20,9 @@ def create_adapter(config: Optional[dict] = None, metrics: Optional[MetricsColle
         url = config.get("url", DEFAULT_CONFIG["url"])
         if not isinstance(url, str):
             raise ValueError(f"config['url'] must be a string, got {type(url).__name__}")
-        return DragonflyFactStoreAdapter(url=url, metrics=metrics)
+        timeout = config.get("timeout", DEFAULT_CONFIG["timeout"])
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+            raise ValueError(f"config['timeout'] must be a positive number, got {timeout!r}")
+        return DragonflyFactStoreAdapter(url=url, metrics=metrics, timeout=float(timeout))
 
     raise ValueError(f"Unknown fact store backend: {backend!r}")
