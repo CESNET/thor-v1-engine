@@ -27,6 +27,9 @@ ENLIST_TOPIC = "thor.enlist"
 DISPATCH_TOPIC_PREFIX = "thor.dispatch."
 RESULT_TOPIC_PREFIX = "thor.result."
 FINISH_TOPIC = "thor.finish"
+# Java-compatible key hashing. Every THOR producer must use it, otherwise one
+# domain lands on different partition numbers in different topics.
+PARTITIONER = "murmur2_random"
 
 _MESSAGE_TYPES = {
     "domain.enlist",
@@ -209,9 +212,7 @@ class KafkaTransport:
                 "bootstrap.servers": config.bootstrap_servers,
                 "client.id": f"{config.client_id}-producer",
                 "enable.idempotence": True,
-                # Make partition selection consistent with the Java Kafka
-                # producer and with other THOR producers using this setting.
-                "partitioner": "murmur2_random",
+                "partitioner": PARTITIONER,
             }
         )
         self._consumer = Consumer(

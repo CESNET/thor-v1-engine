@@ -6,9 +6,10 @@ import json
 import os
 import sys
 import uuid
-from datetime import UTC, datetime
 
 from confluent_kafka import Producer
+
+from thor_engine.kafka_transport import ENLIST_TOPIC, PARTITIONER, utc_timestamp
 
 
 def main() -> int:
@@ -17,7 +18,7 @@ def main() -> int:
         return 2
 
     domain = sys.argv[1]
-    now = datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+    now = utc_timestamp()
     envelope = {
         "id": str(uuid.uuid4()),
         "type": "domain.enlist",
@@ -32,11 +33,11 @@ def main() -> int:
             "bootstrap.servers": os.getenv(
                 "THOR_KAFKA_BOOTSTRAP_SERVERS", "localhost:9092"
             ),
-            "partitioner": "murmur2_random",
+            "partitioner": PARTITIONER,
         }
     )
     producer.produce(
-        "thor.enlist",
+        ENLIST_TOPIC,
         key=domain.encode("utf-8"),
         value=json.dumps(envelope, ensure_ascii=False, allow_nan=False).encode("utf-8"),
         headers=[("correlation_id", envelope["correlation_id"].encode("utf-8"))],

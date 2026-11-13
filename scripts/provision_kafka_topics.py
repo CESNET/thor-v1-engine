@@ -1,15 +1,26 @@
-"""Create/check the THOR topics with a common partition count."""
+"""Create/check the THOR topics with a common partition count.
+
+Services come from compiled flows (--flow) and/or explicit --service names.
+"""
 
 from __future__ import annotations
 
 import argparse
 import os
 import re
+from pathlib import Path
 
 from confluent_kafka.admin import AdminClient, NewTopic
 
+from thor_engine.flow import Flow
+from thor_engine.kafka_transport import (
+    DISPATCH_TOPIC_PREFIX,
+    ENLIST_TOPIC,
+    FINISH_TOPIC,
+    RESULT_TOPIC_PREFIX,
+)
 
-DEFAULT_SERVICES = ("lex_clf_1", "lex_clf_2")
+
 SERVICE_NAME = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
@@ -22,10 +33,22 @@ def topic_names(services: list[str]) -> list[str]:
         if service in {".", ".."} or SERVICE_NAME.fullmatch(service) is None:
             raise ValueError(f"invalid service name: {service!r}")
     return sorted(
-        {"thor.enlist", "thor.finish"}
-        | {f"thor.dispatch.{service}" for service in services}
-        | {f"thor.result.{service}" for service in services}
+        {ENLIST_TOPIC, FINISH_TOPIC}
+        | {f"{DISPATCH_TOPIC_PREFIX}{service}" for service in services}
+        | {f"{RESULT_TOPIC_PREFIX}{service}" for service in services}
     )
+
+
+def create_missing(admin: AdminClient, topics: dict[str, int], replication_factor: int) -> None:
+    existing = admin.list_topics(timeout=15).topics
+    missing = [
+        NewTopic(topic, num_partitions=partitions, replication_factor=replication_factor)
+        for topic, partitions in topics.items()
+        if topic not in existing
+    ]
+    if missing:
+        for future in admin.create_topics(missing, request_timeout=30).values():
+            future.result(timeout=30)
 
 
 def main() -> int:
@@ -36,30 +59,21 @@ def main() -> int:
     )
     parser.add_argument("--partitions", type=int, required=True)
     parser.add_argument("--replication-factor", type=int, default=1)
-    parser.add_argument("--service", action="append", dest="services")
+    parser.add_argument("--flow", action="append", type=Path, default=[], help="compiled flow.json")
+    parser.add_argument("--service", action="append", dest="services", default=[])
+    parser.add_argument("--dead-letter-topic", help="also create this single-partition topic")
     args = parser.parse_args()
     if args.partitions < 1 or args.replication_factor < 1:
         parser.error("partitions and replication-factor must be positive")
 
-    services = args.services or list(DEFAULT_SERVICES)
+    services = sorted(set(args.services).union(*(Flow.load(path).services for path in args.flow)))
+    if not services:
+        parser.error("pass --flow or --service")
     topics = topic_names(services)
     admin = AdminClient({"bootstrap.servers": args.bootstrap_servers})
-    metadata = admin.list_topics(timeout=15)
-    missing = [topic for topic in topics if topic not in metadata.topics]
-    if missing:
-        futures = admin.create_topics(
-            [
-                NewTopic(
-                    topic,
-                    num_partitions=args.partitions,
-                    replication_factor=args.replication_factor,
-                )
-                for topic in missing
-            ],
-            request_timeout=30,
-        )
-        for topic, future in futures.items():
-            future.result(timeout=30)
+    create_missing(admin, dict.fromkeys(topics, args.partitions), args.replication_factor)
+    if args.dead_letter_topic:
+        create_missing(admin, {args.dead_letter_topic: 1}, args.replication_factor)
 
     metadata = admin.list_topics(timeout=15)
     counts: dict[str, int] = {}

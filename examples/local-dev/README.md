@@ -1,0 +1,32 @@
+# Local end-to-end run
+
+`flow.json` is a two-classifier flow with one gate: the domain is halted when
+either lexical score exceeds 0.9. It is small enough to follow a single
+domain through Kafka, the engine and the fact store.
+
+```sh
+pip install -e .
+docker compose up -d --wait
+
+python scripts/provision_kafka_topics.py --partitions 3 \
+    --flow examples/local-dev/flow.json --dead-letter-topic thor.dlq
+
+thor-engine examples/local-dev/flow.json --dead-letter-topic thor.dlq
+python examples/kafka/mock_service.py examples/local-dev/flow.json \
+    --fact lex_score_1=0.95 --fact lex_score_2=0.25
+python examples/kafka/enlist.py suspicious-login.com
+```
+
+The engine logs the verdict, publishes `domain.finish` on `thor.finish`, and
+the domain document can be inspected in the store:
+
+```sh
+docker exec thor-dragonfly redis-cli GET thor:domain:suspicious-login.com
+docker exec thor-kafka /opt/kafka/bin/kafka-console-consumer.sh \
+    --bootstrap-server localhost:9092 --topic thor.finish --from-beginning
+```
+
+The engine refuses to start unless every topic exists with the same
+partition count. `thor-engine --help` lists the settings; each one can also
+be given as a `THOR_*` environment variable. Pass `--metrics-host 127.0.0.1`
+to serve Prometheus metrics on port 9100.

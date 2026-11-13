@@ -1,40 +1,56 @@
-"""Mock lex_clf_1/2 services for exercising the THOR Kafka message loop."""
+"""Mock services for exercising the THOR Kafka message loop.
+
+Answers every dispatch of a compiled flow with a successful result. Each fact
+the dispatched node produces gets its --fact value, or 0.5 by default:
+
+    python examples/kafka/mock_service.py examples/local-dev/flow.json \
+        --fact lex_score_1=0.95 --fact lex_score_2=0.25
+"""
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
-from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from confluent_kafka import Consumer, KafkaError, Producer, TopicPartition
 
+from thor_engine.flow import Flow
+from thor_engine.kafka_transport import PARTITIONER, utc_timestamp
+
 
 BOOTSTRAP_SERVERS = os.getenv("THOR_KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")
-SERVICES = ("lex_clf_1", "lex_clf_2")
 BATCH_SIZE = 64
+DEFAULT_FACT_VALUE = 0.5
 
 
-def _utc_now() -> str:
-    return datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+def _fact(text: str) -> tuple[str, Any]:
+    name, _, raw = text.partition("=")
+    try:
+        return name, json.loads(raw)
+    except json.JSONDecodeError:
+        return name, raw
 
 
-def _result_for(dispatch: dict[str, Any]) -> dict[str, Any]:
+def _result_for(dispatch: dict[str, Any], flow: Flow, values: dict[str, Any]) -> dict[str, Any]:
     data = dispatch["data"]
     service = data["service"]
-    score = 0.95 if service == "lex_clf_1" else 0.25
+    node = flow.nodes.get(data["node_id"])
+    produces = node.produces if node is not None else ()
     return {
         "id": f"{dispatch.get('id', data['node_id'])}-result",
         "type": "service.result",
         "schema_version": 1,
         "correlation_id": dispatch["correlation_id"],
         "domain": dispatch["domain"],
-        "occurred_at": _utc_now(),
+        "occurred_at": utc_timestamp(),
         "data": {
             "node_id": data["node_id"],
             "service": service,
             "outcome": "success",
-            "facts": {service.replace("clf", "score"): score},
+            "facts": {name: values.get(name, DEFAULT_FACT_VALUE) for name in produces},
             "error": None,
             "attempts": 1,
         },
@@ -42,6 +58,14 @@ def _result_for(dispatch: dict[str, Any]) -> dict[str, Any]:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Answer THOR dispatches with canned results.")
+    parser.add_argument("flow", type=Path, nargs="?", default=Path("examples/local-dev/flow.json"))
+    parser.add_argument("--fact", type=_fact, action="append", default=[], metavar="NAME=VALUE")
+    args = parser.parse_args()
+    flow = Flow.load(args.flow)
+    values = dict(args.fact)
+    services = sorted(flow.services)
+
     consumer = Consumer(
         {
             "bootstrap.servers": BOOTSTRAP_SERVERS,
@@ -55,7 +79,7 @@ def main() -> None:
     producer = Producer(
         {
             "bootstrap.servers": BOOTSTRAP_SERVERS,
-            "partitioner": "murmur2_random",
+            "partitioner": PARTITIONER,
             "enable.idempotence": True,
         }
     )
@@ -65,8 +89,8 @@ def main() -> None:
         if error is not None:
             delivery_errors.append(f"{message.topic()} delivery failed: {error}")
 
-    consumer.subscribe([f"thor.dispatch.{service}" for service in SERVICES])
-    print("Mock services listening on thor.dispatch.lex_clf_1/2")
+    consumer.subscribe([f"thor.dispatch.{service}" for service in services])
+    print(f"Mock services listening for {', '.join(services)}", flush=True)
 
     try:
         while True:
@@ -103,7 +127,7 @@ def main() -> None:
             # Publish a batch, wait for every result acknowledgement, then
             # commit only the highest consumed offset for each input partition.
             for _message, dispatch in dispatches:
-                result = _result_for(dispatch)
+                result = _result_for(dispatch, flow, values)
                 service = result["data"]["service"]
                 producer.produce(
                     f"thor.result.{service}",
