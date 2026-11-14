@@ -8,12 +8,15 @@ version = "0.1.0"
 description = "THOR V1 orchestration engine"
 requires-python = ">=3.14"
 dependencies = [
+    "ckdl>=1.0",
     "confluent-kafka>=2.3,<3",
+    "jsonschema>=4.26.0",
     "redis>=5,<9",
 ]
 
 [project.scripts]
 thor-engine = "thor_engine.cli:main"
+thor-kfc = "thor_kfc.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -40,3 +43,10 @@ disallow_untyped_defs = true
 disallow_incomplete_defs = true
 warn_redundant_casts = true
 warn_unused_ignores = true
+
+[tool.setuptools.package-data]
+thor_kfc = ["flow.schema.json"]
+
+[[tool.mypy.overrides]]
+module = ["ckdl", "ckdl.*", "jsonschema", "jsonschema.*"]
+ignore_missing_imports = true

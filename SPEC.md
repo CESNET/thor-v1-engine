@@ -362,8 +362,8 @@ which is exactly what stops the downstream pipeline on an early
 verdict.
 
 Gates do not start propagation on their own. A gate's skip happens
-through the same rule as any other node (it waits on `on_pass` and its
-condition keys), and a gate whose condition references a missing fact
+through the same rule as any other node (it waits on the preceding gate's
+`on_pass`, never its condition keys), and a gate whose condition references a missing fact
 evaluates that operator as false — see [Missing
 facts](#missing-facts); the gate itself is not skipped because a fact
 was missing.
@@ -1109,17 +1109,11 @@ edges.
                        implicitly waits for this fact before it may be
                        dispatched.
 
-  **step_siblings**    Accumulator of node identifiers compiled so far in
-                       the flowwalk since the start of the document (or the
-                       last **step boundary**). A gate takes the whole
-                       accumulator as its `wait_for_settled` and the
-                       accumulator is then **reset**, so a gate waits for
-                       everything compiled since the previous gate — and
-                       two consecutive gates wait for the same set of
-                       siblings. The accumulator is *not* reset by a step,
-                       so a gate compiles waits that cross step boundaries;
-                       steps are an authoring device only and have no
-                       runtime meaning.
+  **step_siblings**    Root task and scatter ids compiled since the previous
+                       gate (or document start). A gate takes this accumulator
+                       as its `wait_for_settled`, then clears it. Steps do not
+                       reset it. Consecutive gates are ordered by the previous
+                       gate's pass fact; they do not repeat sibling waits.
 
   **scatter_stack**    Stack of enclosing scatter node ids, outermost
                        first. Empty outside a scatter. Push before compiling
@@ -1198,10 +1192,10 @@ and every child link must agree with the child's `parent_scatter`.
 Emit a node with `kind: "gate"` and:
 - `id`: `gate:{slug of description}` (see [Node ids](#node-ids))
 - `wait_for_settled`: all ids in `step_siblings` (current accumulator)
-- `wait_for_facts`: empty. A gate waits on settlement, not on facts;
-  the keys its condition reads are resolved when it evaluates, and a
-  key that is missing then simply makes its operator false (see
-  [Missing facts](#missing-facts))
+- `wait_for_facts`: `prev_gate_pass` when non-null, otherwise empty.
+  This orders consecutive gates. Condition keys are not required facts:
+  they are resolved at evaluation and may be missing (see
+  [Missing facts](#missing-facts)).
 - `scope`: `null`
 - `case`: the gate's `case` property, or `null`
 - `produces`: its `on_pass` fact
@@ -1239,8 +1233,14 @@ The artifact contains:
   support — never attempt to reinterpret an unknown format.
 - **`version`** — the flow version, computed as a content hash over the
   canonicalized KFC source and the service catalog:
-  `flow_version = hash(KFC + catalog)`. Any change to either input
-  yields a new version.
+  `flow_version = hash(KFC + catalog)`. The prototype uses SHA-256 over
+  compact, sorted-key, ASCII-escaped JSON containing `flow` and `catalog`.
+  Each contains recursively parsed nodes with `name`, `tag`, `args`
+  (annotation/value pairs), `props` (names to annotation/value pairs), and
+  `children`. Node/argument order and annotations are preserved. Comments,
+  whitespace, and property order are ignored; duplicate properties follow
+  KDL's last-value-wins rule. All catalogue services are included. Changes
+  to this canonical content yield a new version.
 - **`nodes`** — the flat list of compiled nodes. Every node has the same
   base shape, with kind-specific fields:
 
@@ -1291,13 +1291,13 @@ The artifact contains:
   **`wait_for_facts`** Array of fact keys that must be present in the
                       store before the node may be dispatched. For a task
                       node: the service's `requires-facts`, plus the pass
-                      facts of every gate compiled before it
+                      fact of the most recent preceding gate
                       (`prev_gate_pass`). A key inside a scatter may be
                       relative (`.foo`) — it then must hold within the
-                      element the instance runs for. For a gate: empty —
-                      a gate waits on settlement, not facts. For a
+                      element the instance runs for. For a gate: only the
+                      preceding gate's pass fact, if any. For a
                       scatter: the collection key it iterates plus the
-                      pass facts of every gate compiled before it (the
+                      pass fact of the most recent preceding gate (the
                       scatter framework must not launch instances into
                       a halted domain).
 

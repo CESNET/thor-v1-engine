@@ -1,0 +1,16 @@
+step "collect and enrich addresses" {
+    run dns_collector
+    scatter dns.answers {
+        scatter .addresses {
+            run ip_collector
+        }
+    }
+    run summarize
+}
+gate "high risk address" case="malicious" {
+    any dns.answers {
+        any .addresses {
+            eval .risk gte=0.9
+        }
+    }
+}
