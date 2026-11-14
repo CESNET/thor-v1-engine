@@ -23,7 +23,7 @@
     },
     "triggers": {
       "type": "object",
-      "description": "Reverse index mapping each fact key to the ids of the nodes waiting on it. Computed at compile time: for every node, each entry of wait_for_facts maps to the node id. When a fact arrives, the engine looks up exactly the nodes that may have become eligible.",
+      "description": "Reverse index of absolute wait_for_facts keys only. Relative keys remain on node templates and are indexed by parent-chain patterns at engine load.",
       "additionalProperties": {
         "type": "array",
         "items": { "type": "string" },
@@ -41,10 +41,9 @@
         {
           "if": { "properties": { "kind": { "const": "task" } }, "required": ["kind"] },
           "then": {
-            "required": ["service", "scatter_context"],
+            "required": ["service", "parent_scatter", "timeout_ms", "accepted_args"],
             "properties": {
               "service": { "type": "string" },
-              "scatter_context": { "type": ["string", "null"] },
               "args": { "type": "object" }
             }
           }
@@ -52,7 +51,7 @@
         {
           "if": { "properties": { "kind": { "const": "scatter" } }, "required": ["kind"] },
           "then": {
-            "required": ["scatter_collection", "children"],
+            "required": ["scatter_collection", "children", "parent_scatter"],
             "properties": {
               "scatter_collection": { "type": "string" },
               "children": {
@@ -81,8 +80,9 @@
           "then": {
             "properties": {
               "service": false,
-              "scatter_context": false,
-              "args": false
+              "args": false,
+              "timeout_ms": false,
+              "accepted_args": false
             }
           }
         },
@@ -101,6 +101,7 @@
           "if": { "properties": { "kind": { "not": { "const": "gate" } } }, "required": ["kind"] },
           "then": {
             "properties": {
+              "parent_scatter": false,
               "case": false,
               "condition": false,
               "on_pass": false,
@@ -123,7 +124,7 @@
         },
         "wait_for_settled": {
           "type": "array",
-          "description": "Node ids that must have settled (done, failed, or skipped) before this node may be dispatched. Gates only: gate nodes wait for all preceding step siblings. Task and scatter nodes are data-driven and wait on facts; in particular, scatter children never wait for their enclosing scatter. The scatter node waiting for its children settling is implicit.",
+          "description": "Node template ids whose applicable instances must settle. Gates await root siblings; collection consumers await enrichment scatter summaries. See SPEC.md for context matching and lifting; children never await their enclosing scatter.",
           "items": { "type": "string" },
           "uniqueItems": true
         },
@@ -135,11 +136,31 @@
         },
         "scope": {
           "type": ["string", "null"],
-          "description": "Fact key path under which produces land, or null for flat top-level facts. Collectors declare a scope (dns, rdap, ...) forming a per-source namespace; classifiers write flat."
+          "description": "Catalogue output scope: null for document root, absolute path for root namespace, dot-prefixed path relative to current scatter element. Relative scopes require a parent scatter."
         },
         "service": {
           "type": "string",
           "description": "Service name dispatched by this node. Task nodes only."
+        },
+        "timeout_ms": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Task only, required. Catalogue dispatch deadline in milliseconds, measured from dispatch. Independent of service arguments."
+        },
+        "accepted_args": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Task only, required. All declared argument names mapped to their catalogue types, including arguments without defaults. Unannotated args use string; bool is normalized to boolean. Used to project and type-check domain overrides. Empty means no arguments accepted; every compiled args key must be declared here."
+        },
+        "parent_scatter": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Task/scatter only, required. Immediate parent scatter node id, or null at root. Parent/children links must agree and form a forest."
         },
         "args": {
           "type": "object",
@@ -152,13 +173,9 @@
         },
         "children": {
           "type": "array",
-          "description": "Ids of the task nodes executed once per element of the scattered collection. Scatter nodes only. The scatter settles when all instances of all children have settled.",
+          "description": "Direct task or scatter child node ids, in authoring order. Expanded once per collection element; recursive settlement includes nested scatter instances.",
           "items": { "type": "string" },
           "uniqueItems": true
-        },
-        "scatter_context": {
-          "type": ["string", "null"],
-          "description": "Task nodes inside a scatter only. The collection key of the enclosing scatter (e.g. 'dns_records.a_records'), or null outside a scatter. The engine dispatches one instance per collection element; the instance's relative key scope ('.') is the element, and keys written by the instance land under the element path."
         },
         "case": {
           "type": ["string", "null"],

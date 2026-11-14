@@ -85,7 +85,7 @@ normative.
                    facts + upstream gate pass), a scope annotation, and a
                    produces list.
 
-  **scatter node** A compiled group of task nodes that execute once per
+  **scatter node** A compiled group of task or scatter nodes that execute once per
                    element of a collection fact. Settles when all
                    instances across all elements have settled.
 
@@ -946,6 +946,7 @@ Produced by the engine; consumed by the named service.
   "occurred_at": "2026-08-19T09:30:01Z",
   "data": {
     "node_id": "task:lex_clf_1",    // which compiled node dispatched this
+    "index_path": [],              // required; outermost-to-innermost indexes
     "service": "lex_clf_1",
     "flow_version": "h4x1",         // pinned version of the dispatching domain
     "args": {                       // merged dispatch args: flow `run` values plus domain args
@@ -982,6 +983,8 @@ Produced by the service; consumed by the engine.
   "occurred_at": "2026-08-19T09:30:02Z",
   "data": {
     "node_id": "task:lex_clf_1",
+    "index_path": [],              // MUST equal the dispatch index_path
+    "flow_version": "h4x1",        // MUST equal the dispatch flow_version
     "service": "lex_clf_1",
     "outcome": "success",          // success | error | skip
     "facts": {                     // values keyed by the service's `provides-facts`
@@ -1093,9 +1096,10 @@ keeping the message surface minimal, and it is listed as a V1 non-goal.
 ## Compilation
 
 Compilation transforms a valid KFC and a service catalog into a
-flat directed acyclic graph (DAG) of nodes. The compiler performs a
-single top-to-bottom walk of the step list, carrying three context
-variables.
+flat directed acyclic graph (DAG) of nodes. The compiler walks the flow in authoring order, carrying the context
+below. A subsequent dependency-resolution pass adds collection-consumer
+settlement edges and rejects cycles, including implicit scatter completion
+edges.
 
 ### Compiler context
 
@@ -1117,9 +1121,9 @@ variables.
                        steps are an authoring device only and have no
                        runtime meaning.
 
-  **key_scope**        The fact key path of the enclosing scatter block, or
-                       null if not inside a scatter. Inherited by all task
-                       nodes compiled within the block.
+  **scatter_stack**    Stack of enclosing scatter node ids, outermost
+                       first. Empty outside a scatter. Push before compiling
+                       a scatter body and restore the previous stack on exit.
   -------------------- ------------------------------------------------------
 
 ### Compilation rules per construct
@@ -1129,14 +1133,26 @@ variables.
 Emit a node with `kind: "task"` and:
 - `id`: `task:{service}` (see [Node ids](#node-ids))
 - `service`: the service name the `run` names
-- `scatter_context`: the `scatter_collection` of the enclosing scatter
-  block, or `null` outside a scatter
+- `parent_scatter`: the node id at the top of `scatter_stack`, or
+  `null` outside a scatter
 - `wait_for_facts`: `...service.requires-facts`, `prev_gate_pass` (if non-null).
   Inside a scatter this inheritance is what keeps per-element instances
   gated behind the lex gates — a `gate-pass:*` key here is absolute and
   reads from the store once per domain, not per element.
-- `scope`: `key_scope` (if non-null)
+- `scope`: the catalogue scope, preserved as declared. `null` means
+  the document root; an absolute path means that root namespace; `.` or
+  a dot-prefixed path resolves against the current element. Relative
+  scopes and relative required facts are invalid outside a scatter.
+  The validator rejects potentially overlapping writes, including multiple
+  instances writing the same absolute output path.
 - `produces`: `...service.provides-facts`
+- `timeout_ms`: the service's required catalogue `timeout`, a positive
+  number of milliseconds measured from dispatch.
+- `accepted_args`: an object mapping every declared catalogue `arg` name
+  to its type, including arguments without defaults. An unannotated
+  argument has type `string`; `bool` is normalized to `boolean`.
+  This is empty when the service declares no arguments. The engine uses
+  it to project and type-check domain arguments independently of `args`.
 - `args`: the service's catalogue `arg` defaults, overridden by the
   `property=value` pairs on the `run` statement, each validated against
   the declared `arg` name and type. Omitted when the result is empty.
@@ -1154,23 +1170,28 @@ Append node id to `step_siblings`.
 
 **scatter collection.path { ... }**
 
-Set `key_scope` = collection.path and recurse into the children using
-the updated context. Then emit a node with `kind: "scatter"` and:
-- `id`: `scatter:{collection key}` (see [Node ids](#node-ids))
-- `scatter_collection`: the collection key the block iterates
-- `children`: the ids of the task nodes emitted from the block's body
-- `wait_for_facts`: the collection key itself, plus `prev_gate_pass`
-  (if non-null)
-- `wait_for_settled`: empty. The scatter is data-driven, and its own
-  settlement is implicit — it settles once every instance of every
-  child has settled
-- `scope`: `null`
-- `produces`: empty. The children's results live under the elements of
-  the scattered collection, so the scatter node writes no fact of its
-  own
+Allocate the scatter id before compiling its body. Record the current
+stack top as its `parent_scatter`, push this scatter's id, recursively
+compile the body, then restore the previous stack. Emit one flat node
+with `kind: "scatter"` and:
+- `id`: `scatter:{collection key}` with the normal collision suffix.
+- `parent_scatter`: the immediately enclosing scatter id, or `null`.
+- `scatter_collection`: the collection key as authored. An absolute key
+  resolves from the document root; a relative key resolves from the
+  enclosing element. Relative collection keys are invalid at flow root.
+- `children`: ids of direct task and scatter children, in authoring order.
+  Descendants belong only to their immediate parent; gates cannot be children.
+- `wait_for_facts`: the collection key plus `prev_gate_pass`, if non-null.
+- `wait_for_settled`: empty; completion of child instances is implicit.
+- `scope`: `null`.
+- `produces`: empty; descendants write their own scoped outputs.
 
-Reset `key_scope`. Append the scatter node id to `step_siblings`. The
-children are ordinary task nodes and are *not* appended separately.
+Only root tasks and root scatters enter `step_siblings`. Scatter body
+compilation uses its own child accumulator and cannot leak descendants
+into the gate barrier. All nodes remain in a flat artifact list; parent
+links, not array position, define nesting. Parent links must form a forest,
+each non-root task/scatter must occur exactly once in its parent's children,
+and every child link must agree with the child's `parent_scatter`.
 
 **gate name { ... }**
 
@@ -1235,12 +1256,14 @@ The artifact contains:
 
     // task only
     "service": "lex_clf_1",           // service dispatched by this node
-    "scatter_context": null,          // enclosing scatter's collection key, or null
+    "parent_scatter": null,           // enclosing scatter node id, or null
+    "timeout_ms": 30000,              // catalogue dispatch deadline in milliseconds
+    "accepted_args": { "max_size": "number" }, // all declared args and their types
     "args": { "max_size": 10485760 }, // catalogue arg defaults + run properties
 
     // scatter only
     "scatter_collection": "dns_records.a_records", // collection key iterated
-    "children": ["task:ip_collector"],  // task node ids executed per element
+    "children": ["task:ip_collector"],  // direct task or scatter child ids
 
     // gate only
     "case": "malicious",              // verdict when halted; null → "halted"
@@ -1295,7 +1318,9 @@ The artifact contains:
   **`scope`**         Fact key path under which this node's `produces`
                       land, or `null` for flat top-level facts. Collectors
                       declare a scope (`dns`, `rdap`, ...) forming a
-                      per-source namespace; classifiers write flat.
+                      per-source namespace; classifiers write flat. A dot-prefixed scope
+                      resolves against the current scatter element; `.`
+                      means the element itself.
 
   **`produces`**      Array of fact keys this node writes to the store:
                       the service's `provides-facts` for a task; empty for
@@ -1308,12 +1333,26 @@ The artifact contains:
 
   **`service`**       Task only. The service name this node dispatches.
 
-  **`scatter_context`** Task only. The collection key of the enclosing
-                      scatter (`"dns_records.a_records"`), or `null`
-                      outside a scatter. The engine dispatches one
-                      instance per collection element; the instance
-                      writes its facts under the element's key path, and
-                      relative keys (`.`) resolve against it.
+  **`timeout_ms`**    Task only, required. Positive numeric dispatch
+                      deadline in milliseconds, copied from the service's
+                      catalogue `timeout`. This is engine metadata,
+                      independent of any service argument named `timeout`.
+
+  **`accepted_args`** Task only, required. Object mapping every declared
+                      argument name to its type, including arguments with
+                      no default and no flow override. Unannotated args
+                      use `string`; `bool` is normalized to `boolean`.
+                      The engine accepts domain overrides only for these
+                      names and only when their values match the declared
+                      types, as specified in Service boundary. Empty `{}`
+                      means no domain arguments are accepted. Every key
+                      in compiled `args` must appear in this object.
+
+  **`parent_scatter`** Task and scatter only, required. Immediately
+                      enclosing scatter node id, or `null` at flow root.
+                      Replaces the ambiguous collection-valued
+                      `scatter_context`: distinct scatters may iterate
+                      the same collection.
 
   **`args`**          Task only, optional. The service arguments resolved
                       at compile time: the catalogue `arg` defaults
@@ -1327,10 +1366,9 @@ The artifact contains:
   **`scatter_collection`** Scatter only. The collection key this scatter
                       iterates over.
 
-  **`children`**      Scatter only. The task node ids executed once per
-                      element of the scattered collection. The scatter
-                      settles when all instances of all its children have
-                      settled.
+  **`children`**      Scatter only. Direct task or scatter child node ids,
+                      in authoring order. Each executes once per element.
+                      Settlement includes nested scatter instances recursively.
 
   **`case`**          Gate only. The gate's `case` property; when the gate
                       halts, this value is recorded as the domain's
@@ -1362,58 +1400,94 @@ The artifact contains:
   O(affected nodes) rather than O(flow size).
 
   The index contains only **absolute** keys; a relative key (`...`)
-  inside a scatter is compiled away (see below) and never appears in the
+  inside a scatter is retained on the node and indexed at engine load (see below) and never appears in the
   index — neither as a literal `".foo"` entry nor as a synthesized
   absolute pattern.
 
-#### Per-element triggering inside a scatter
+#### Scatter instances, nesting, and triggering
 
-The instances of a scatter child are domain-level tasks that happen to
-be keyed by an element index. Their *eligibility* is an engine-internal
-concept, not a compiled field, so this section is the normative rule for
-how the engine wakes them.
+Compiled nodes are templates. Runtime identity is the tuple
+`(flow_version, domain, node_id, index_path)`. `index_path` is an ordered
+array of non-negative integer element indexes, outermost first. Root
+nodes use `[]`; a task inside two scatters uses `[outer, inner]`.
+A scatter instance's own path identifies its enclosing elements; it
+appends each index of its collection when creating direct child instances.
+Indexes are stable because collections cannot be replaced or reordered.
 
-- **Static pattern.** The scatter node has `scatter_collection: K` and
-  `children: [T1, T2, ...]`. Every relative `wait_for_facts` entry of
-  every child receives, at engine load, the static pattern
-  `K.<index>.<suffix>` where `<suffix>` is the relative key with its
-  leading dot stripped (`.risk` → `K.<index>.risk`).
-- **Arrival match.** A fact is written under `K.i.S` (by instance i of
-  a child). The engine computes the set of child instances that may
-  have become eligible as: for each child `Tc`, the (static) set of
-  suffixes `Tc` waits on, i.e. the collection of `<suffix>` parts of
-  its relative keys; the arrival contributes to instance `(Tc, i)`.
-  This is a map lookup keyed by child id + `(index, suffix)` pattern
-  precomputed at flow load — O(children × their relative waits) per
-  arrival, independent of collection size.
-- **Instance eligibility.** Instance `(Tc, i)` is dispatchable when all
-  of the following hold:
-  1. every relative key resolves within element `i` — for `.foo`, the
-     fact `K.i.foo` exists in the store,
-  2. every absolute key in `wait_for_facts` (e.g. `gate-pass:*`)
-     exists in the store,
-  3. instance `(Tc, i)` has not been dispatched or settled.
-  
-  When all conditions hold, the engine dispatches the service once,
-  with `data.facts` equal to the instance's snapshot: relative keys
-  read from element `K.i`, absolute keys from the document root. The
-  instance's `attempts`/`settled` bookkeeping is plain per-node
-  bookkeeping — one settled record per child node id, with the
-  element's settlement collapsed into the enclosing scatter's summary
-  (the scatter settles when all instances of all children settle).
-- **Empty collection and skip.** If the collection `K` does not exist
-  or is empty, the scatter settles immediately with zero instances and
-  no per-element evaluation is done — the scatter is complete by
-  construction. An instance that settles `skipped` (its service chose
-  `outcome=skip`, or one of its absolute `wait_for_facts` was marked
-  permanently unavailable by skip propagation) marks only its own
-  planned writes as permanently unavailable; the other elements and
-  the scatter settle normally.
+For example:
 
-A flow author never writes any of this: per-element triggering is a
-consequence of placing a `run` inside a `scatter` block plus the
-service declaring relative `requires-facts`. The scatter node,
-`children`, and the engine-side pattern matching are all derived.
+```kdl
+step "collect nested addresses" {
+    run dns_collector
+    scatter dns.answers {
+        scatter .addresses {
+            run ip_collector
+        }
+    }
+}
+```
+
+The outer scatter instance has path `[]`; its inner scatter instance for
+answer 2 has `[2]`; `ip_collector` for address 4 has `[2,4]`. The latter's
+current element is `dns.answers.2.addresses.4`. A required `.ip` resolves
+to `dns.answers.2.addresses.4.ip`, and scope `.` with output `risk` writes
+`dns.answers.2.addresses.4.risk`. Relative keys always refer to the
+innermost element; there is no implicit parent lookup or `..` syntax.
+Absolute keys always read from the document root. Relative collection
+paths are resolved before appending the next element index.
+
+**Dispatch and results.** Every dispatch carries `data.index_path` and
+`data.flow_version`; the service copies both verbatim into its result,
+together with `node_id`. Facts in the snapshot retain their declared key
+names (`.ip`, for example); services do not resolve store paths. The engine
+validates the result against an actually dispatched instance, including
+path length, index bounds, and pinned version. An unknown or mismatched
+identity is dropped and logged without writing facts or settling another
+instance. Duplicate results and timeouts are handled per instance.
+
+**Eligibility and triggering.** A child instance exists only after its
+parent scatter instance has expanded. It runs once all resolved
+`wait_for_facts` exist and all applicable `wait_for_settled` instances
+have settled. At load the engine builds relative-key patterns from the
+parent chain, such as `dns.answers.<i>.addresses.<j>.risk`, and absolute
+fact and settlement indexes. An arrival wakes only matching existing
+instances; it does not scan every collection element or fabricate new
+instances. A required absolute fact can wake instances across branches;
+a relative fact wakes only instances resolving to that concrete path.
+
+**Collection consumers.** The compiler adds scatter settlement dependencies
+for consumers of an enriched collection or its ancestors, comparing
+resolved path templates rather than just authored relative strings. A
+consumer inside the scatter doing that enrichment is exempt from waiting
+on that enclosing scatter. A consumer in the same parent context waits on
+the matching scatter instance; a consumer outside waits on the enclosing
+scatter summary covering all relevant descendant instances. Dependencies
+across unrelated instance contexts must be lifted to that common enclosing
+summary. Reject dependency cycles, including a consumer waiting on a
+scatter that cannot expand until that consumer produces its collection.
+
+**Settlement and absence.** An empty collection settles its scatter
+instance `done` with zero children. An absent collection is pending while
+a producer can still supply it; permanent unavailability skips that
+scatter instance. A present non-collection value fails the instance as a
+contract violation. An expanded scatter settles `done` after every direct
+child instance settles, including nested scatter summaries; child failures
+or skips leave missing enrichment fields and do not fail unrelated
+branches. Failed/skipped instances make only their resolved planned output
+paths unavailable. A skipped scatter also makes its uninstantiated
+descendants' planned writes unavailable in that branch. Absolute output
+paths retain their absolute meaning. A halt stops all new instances and
+drops late results; exhaustion requires no running or potentially eligible
+instance anywhere in the hierarchy.
+
+**Persistent bookkeeping.** Root nodes retain `settled[node_id]` records.
+For non-root templates use `settled[node_id].instances`, keyed by compact
+JSON index arrays (for example, `"[2,4]"`), with an independent status,
+timestamp, attempts, and retry log per instance. Running dispatch identity
+and deadlines must also be persisted per instance for recovery and duplicate
+handling. A root scatter's terminal record summarizes its whole subtree;
+a nested scatter's instance record summarizes only that branch. Never
+collapse multiple task instances into one task settlement record.
 
 #### Node ids
 
