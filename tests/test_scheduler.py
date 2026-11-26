@@ -202,6 +202,42 @@ class ResultTests(SchedulerTestCase):
         self.assertEqual(self.outputs.dispatches[-1].data["flow_version"], "v1")
 
 
+def consecutive_gates_flow(version: str = "v1") -> dict:
+    """Two gates in a row, the second one waits for the first to pass."""
+    return artifact(
+        version,
+        [
+            task("lex", wait=["dn"], produces=["lex_score"]),
+            gate("malicious", after=["task:lex"], condition={"op": "eval", "key": "lex_score", "gte": 0.9}),
+            gate(
+                "benign",
+                after=[],
+                wait=["gate-pass:malicious"],
+                condition={"op": "eval", "key": "lex_score", "lt": 0.1},
+                case="benign",
+            ),
+            task("expensive", wait=["dn", "gate-pass:benign"], produces=["deep_score"]),
+        ],
+    )
+
+
+class ConsecutiveGateTests(SchedulerTestCase):
+    flow_artifact = staticmethod(consecutive_gates_flow)
+
+    def test_second_gate_waits_for_the_first_to_pass(self) -> None:
+        self.handle(self.records.enlist())
+
+        self.assertEqual(self.outputs.dispatched_nodes(), ["task:lex"])
+        self.assertNotIn("gate:benign", self.doc["settled"])
+        self.assertEqual(self.doc["state"], "running")
+
+    def test_gates_decide_in_order_once_the_score_arrives(self) -> None:
+        self.handle(self.records.enlist(), self.records.result("lex", {"lex_score": 0.5}))
+
+        self.assertTrue(self.doc["gate-pass:benign"])
+        self.assertEqual(self.outputs.dispatched_nodes(), ["task:lex", "task:expensive"])
+
+
 class ReplayTests(SchedulerTestCase):
     def test_replayed_record_resends_its_dispatches_without_writing(self) -> None:
         enlist = self.records.enlist()

@@ -117,11 +117,13 @@ def task(service: str, *, wait: list[str], produces: list[str], **extra: Any) ->
     }
 
 
-def gate(name: str, *, after: list[str], condition: dict, case: str | None = None) -> dict:
+def gate(
+    name: str, *, after: list[str], condition: dict, case: str | None = None, wait: list[str] | None = None
+) -> dict:
     return {
         "id": f"gate:{name}",
         "kind": "gate",
-        "wait_for_facts": [],
+        "wait_for_facts": wait or [],
         "wait_for_settled": after,
         "scope": None,
         "produces": [f"gate-pass:{name}"],

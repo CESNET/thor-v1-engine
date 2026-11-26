@@ -280,7 +280,7 @@ class _Step:
             if node.id in self._settled:
                 continue
             if node.kind == "gate":
-                if all(self._is_settled(dependency) for dependency in node.wait_for_settled):
+                if self._ready(node):
                     queue.extend(self._decide(node))
             elif self._unreachable(node):
                 self._settle(node, "skipped", reason="required fact can no longer arrive")
