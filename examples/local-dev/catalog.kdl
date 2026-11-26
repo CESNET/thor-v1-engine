@@ -1,0 +1,11 @@
+service lex_clf_1 {
+    requires-facts dn
+    provides-facts (number)lex_score_1
+    timeout 5000
+}
+
+service lex_clf_2 {
+    requires-facts dn
+    provides-facts (number)lex_score_2
+    timeout 5000
+}

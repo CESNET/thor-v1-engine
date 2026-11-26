@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 import threading
 import time
 import unittest
@@ -19,6 +20,7 @@ from pathlib import Path
 
 from confluent_kafka import Consumer, KafkaException, Producer, TopicPartition
 from confluent_kafka.admin import AdminClient, NewTopic
+from engine_support import compile_local_demo
 from store_support import create_test_adapter
 
 from thor_engine.flow import Flow, FlowRegistry
@@ -36,7 +38,6 @@ from thor_engine.kafka_transport import (
 from thor_engine.scheduler import Scheduler
 
 BOOTSTRAP = os.environ.get("THOR_TEST_KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")
-FLOW = Path(__file__).resolve().parents[1] / "examples" / "local-dev" / "flow.json"
 DEAD_LETTER_TOPIC = "thor.dlq"
 TIMEOUT = 60.0
 
@@ -137,7 +138,8 @@ class EndToEndTests(unittest.TestCase):
         admin = _admin()
         self.store = create_test_adapter()
         self.addCleanup(self.store.close)
-        self.flow = Flow.load(FLOW)
+        with tempfile.TemporaryDirectory() as directory:
+            self.flow = Flow.load(compile_local_demo(Path(directory)))
         group = f"thor-e2e-{uuid.uuid4()}"
         self.transport = KafkaTransport(
             KafkaTransportConfig(

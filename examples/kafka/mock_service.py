@@ -3,7 +3,7 @@
 Answers every dispatch of a compiled flow with a successful result. Each fact
 the dispatched node produces gets its --fact value, or 0.5 by default:
 
-    python examples/kafka/mock_service.py examples/local-dev/flow.json \
+    python examples/kafka/mock_service.py build/local-dev/flow.json \
         --fact lex_score_1=0.95 --fact lex_score_2=0.25
 """
 
@@ -58,7 +58,7 @@ def _result_for(dispatch: dict[str, Any], flow: Flow, values: dict[str, Any]) ->
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Answer THOR dispatches with canned results.")
-    parser.add_argument("flow", type=Path, nargs="?", default=Path("examples/local-dev/flow.json"))
+    parser.add_argument("flow", type=Path, nargs="?", default=Path("build/local-dev/flow.json"))
     parser.add_argument("--fact", type=_fact, action="append", default=[], metavar="NAME=VALUE")
     args = parser.parse_args()
     flow = Flow.load(args.flow)

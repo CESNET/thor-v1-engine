@@ -1,0 +1,11 @@
+step "evaluating lexical features" {
+    run lex_clf_1
+    run lex_clf_2
+}
+
+gate "lex way too sus" {
+    any {
+        eval lex_score_1 gt=0.9
+        eval lex_score_2 gt=0.9
+    }
+}

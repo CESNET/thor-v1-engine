@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import tempfile
 import unittest
+from pathlib import Path
 
-from engine_support import MemoryStore, RecordingOutputs, Records, artifact, gate, staged_flow, task
+from engine_support import MemoryStore, RecordingOutputs, Records, artifact, compile_local_demo, gate, staged_flow, task
 
 from thor_engine.flow import Flow, FlowRegistry
 from thor_engine.kafka_transport import KafkaRecord
@@ -28,6 +30,32 @@ class SchedulerTestCase(unittest.TestCase):
     @property
     def doc(self) -> dict:
         return self.store.document("example.com")
+
+
+class CompiledLocalDemoTests(unittest.TestCase):
+    def test_compiled_demo_waits_for_both_scores_and_finishes(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            flow = Flow.load(compile_local_demo(Path(directory)))
+
+        for first_score, state, verdict in ((0.95, "halted", "halted"), (0.25, "exhausted", None)):
+            with self.subTest(first_score=first_score):
+                store, outputs, records = MemoryStore(), RecordingOutputs(), Records()
+                scheduler = Scheduler(FlowRegistry.of([flow]), store, outputs, clock=lambda: NOW)
+
+                scheduler.handle(records.enlist())
+                self.assertCountEqual(outputs.dispatched_nodes(), ["task:lex_clf_1", "task:lex_clf_2"])
+
+                scheduler.handle(records.result("lex_clf_1", {"lex_score_1": first_score}))
+                self.assertFalse(outputs.finishes)
+                self.assertNotIn("gate:lex-way-too-sus", store.document(records.domain)["settled"])
+
+                scheduler.handle(records.result("lex_clf_2", {"lex_score_2": 0.25}))
+                self.assertEqual(store.document(records.domain)["state"], state)
+                self.assertEqual(len(outputs.finishes), 1)
+                finish = outputs.finishes[0]
+                self.assertEqual(finish.type, "domain.finish")
+                self.assertEqual(finish.data["state"], state)
+                self.assertEqual(finish.data["verdict"], verdict)
 
 
 class EnlistTests(SchedulerTestCase):

@@ -4,11 +4,25 @@ from __future__ import annotations
 
 import copy
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from thor_engine.kafka_transport import Envelope, KafkaRecord
 from thor_engine.store.adapter import FactStoreAdapter, new_domain_document
 from thor_engine.store.exceptions import DomainNotEnlistedError, ReenlistError
+from thor_kfc.cli import main as kfc_main
+
+LOCAL_DEMO = Path(__file__).resolve().parents[1] / "examples" / "local-dev"
+
+
+def compile_local_demo(output_dir: Path) -> Path:
+    output = output_dir / "flow.json"
+    code = kfc_main([
+        "compile", str(LOCAL_DEMO / "catalog.kdl"), str(LOCAL_DEMO / "flow.kdl"), "-o", str(output),
+    ])
+    if code != 0:
+        raise AssertionError(f"Local demo compilation failed with exit code {code}")
+    return output
 
 
 class MemoryStore:

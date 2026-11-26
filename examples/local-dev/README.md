@@ -1,27 +1,44 @@
 # Local end-to-end run
 
-`flow.json` is a two-classifier flow with one gate: the domain is halted when
-either lexical score exceeds 0.9. It is small enough to follow a single
-domain through Kafka, the engine and the fact store.
+This runs SPEC Example 1 through the compiler and engine. The service catalog
+declares two mock lexical classifiers; the flow waits for both and halts if
+either score exceeds 0.9.
+
+From the repository root, compile the catalog and flow, then start the local
+Kafka and Dragonfly services:
 
 ```sh
 uv sync
+mkdir -p build/local-dev
+uv run thor-kfc compile examples/local-dev/catalog.kdl examples/local-dev/flow.kdl \
+    -o build/local-dev/flow.json
 docker compose up -d --wait
-
 uv run scripts/provision_kafka_topics.py --partitions 3 \
-    --flow examples/local-dev/flow.json --dead-letter-topic thor.dlq
-
-uv run thor-engine examples/local-dev --dead-letter-topic thor.dlq
-uv run examples/kafka/mock_service.py examples/local-dev/flow.json \
-    --fact lex_score_1=0.95 --fact lex_score_2=0.25
-uv run examples/kafka/enlist.py suspicious-login.com
+    --flow build/local-dev/flow.json --dead-letter-topic thor.dlq
 ```
+
+Run the engine and mock services in separate terminals, then submit a domain:
+
+```sh
+# Terminal 1
+uv run thor-engine build/local-dev --dead-letter-topic thor.dlq
+
+# Terminal 2
+uv run examples/kafka/mock_service.py build/local-dev/flow.json \
+    --fact lex_score_1=0.95 --fact lex_score_2=0.25
+
+# Terminal 3
+uv run examples/kafka/enlist.py demo.example
+```
+
+All three consumers use the newly compiled artifact. The checked-in
+`examples/local-dev/flow.json` is a legacy test fixture and is not used here.
 
 The engine logs the verdict, publishes `domain.finish` on `thor.finish`, and
 the domain document can be inspected in the store:
 
 ```sh
-docker exec thor-dragonfly redis-cli GET thor:domain:suspicious-login.com
+docker exec thor-dragonfly redis-cli GET thor:domain:demo.example
 docker exec thor-kafka /opt/kafka/bin/kafka-console-consumer.sh \
     --bootstrap-server localhost:9092 --topic thor.finish --from-beginning
 ```
@@ -33,7 +50,7 @@ should read the same one (a shared volume or a ConfigMap). To deploy, add the
 new artifact and point `current.json` at it:
 
 ```sh
-cp flow.json /srv/thor/flows/<version>.json
+cp build/local-dev/flow.json /srv/thor/flows/<version>.json
 ln -sfn <version>.json /srv/thor/flows/current.json
 ```
 
