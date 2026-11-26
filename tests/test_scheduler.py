@@ -194,6 +194,21 @@ class ResultTests(SchedulerTestCase):
 
         self.assertEqual(self.store.document("example.com"), document)
 
+    def test_finished_domain_keeps_working_after_its_flow_is_retired(self) -> None:
+        self.handle(
+            self.records.enlist(),
+            self.records.result("dns", {"a_records": []}),
+            self.records.result("lex", {"lex_score": 0.95}),
+        )
+        other = Scheduler(FlowRegistry.of([Flow.from_artifact(staged_flow("v2"))]), self.store, self.outputs)
+
+        other.handle(self.records.result("report", {"summary": "late"}))
+        other.handle(self.records.enlist())
+
+        self.assertEqual(self.doc["state"], "halted")
+        self.assertEqual(len(self.outputs.late), 1)
+        self.assertEqual(len(self.outputs.finishes), 1)
+
     def test_domains_finish_on_the_version_they_were_enlisted_with(self) -> None:
         self.handle(self.records.enlist())
         self.flows.deploy(Flow.from_artifact(staged_flow("v2")))

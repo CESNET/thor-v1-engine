@@ -15,6 +15,7 @@ import logging
 from collections import deque
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import suppress
+from functools import cached_property
 from typing import Any, Protocol
 
 from thor_engine.conditions import MISSING, evaluate, has_fact, lookup
@@ -94,13 +95,7 @@ class Scheduler:
         now = self._clock()
 
         def apply(doc: dict) -> bool:
-            flow = self._flows.get(doc["flow_version"])
-            if flow is None:
-                raise UnknownFlowVersion(
-                    f"{envelope.domain} is pinned to flow {doc['flow_version']}, which is not in the "
-                    "flow directory; restore the artifact to let the engine continue"
-                )
-            step = _Step(flow, doc, record, now, self._max_dispatch_bytes)
+            step = _Step(self._flows, doc, record, now, self._max_dispatch_bytes)
             steps[:] = [step]
             return step.run()
 
@@ -125,7 +120,7 @@ class Scheduler:
     def _emit(self, step: _Step, doc: dict) -> None:
         envelope = step.record.envelope
         if step.late:
-            self._outputs.record_late_result_drop(envelope, flow_version=step.flow.version)
+            self._outputs.record_late_result_drop(envelope, flow_version=doc["flow_version"])
             return
         for node_id in step.dispatches:
             self._outputs.publish_dispatch(self._dispatch(step, doc, step.flow.nodes[node_id]))
@@ -175,8 +170,8 @@ class _Step:
     touches nothing but ``doc`` and its own fields.
     """
 
-    def __init__(self, flow: Flow, doc: dict, record: KafkaRecord, now: str, max_dispatch_bytes: int) -> None:
-        self.flow = flow
+    def __init__(self, flows: FlowRegistry, doc: dict, record: KafkaRecord, now: str, max_dispatch_bytes: int) -> None:
+        self._flows = flows
         self.doc = doc
         self.record = record
         self.now = now
@@ -188,6 +183,21 @@ class _Step:
         self._settled: dict[str, dict[str, Any]] = doc.setdefault("settled", {})
         self._engine: dict[str, Any] = doc.setdefault("engine", {"consumed": {}})
         self._partition = f"{record.topic}:{record.partition}"
+
+    @cached_property
+    def flow(self) -> Flow:
+        """The flow the domain is pinned to, looked up only when needed.
+
+        A finished domain never needs it, so late results, replays and repeated
+        enlists keep working after its artifact has been retired.
+        """
+        flow = self._flows.get(self.doc["flow_version"])
+        if flow is None:
+            raise UnknownFlowVersion(
+                f"{self.doc['dn']} is pinned to flow {self.doc['flow_version']}, which is not in the "
+                "flow directory; restore the artifact to let the engine continue"
+            )
+        return flow
 
     def run(self) -> bool:
         """Apply the record; False means the document is left unchanged."""
