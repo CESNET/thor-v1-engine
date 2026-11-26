@@ -345,11 +345,13 @@ class KafkaTransport:
         per record (see :attr:`KafkaRecord.idempotency_key`).
         """
         self._ensure_started()
-        messages = self._consumer.consume(
-            num_messages=self.config.max_batch_size,
-            timeout=self.config.poll_timeout_seconds,
-        )
-        return self._process_messages(messages, handler)
+        # Wait only for the first record and take the rest of the batch from
+        # what is already fetched; consume() alone would wait out the timeout.
+        first = self._consumer.poll(self.config.poll_timeout_seconds)
+        if first is None:
+            return 0
+        rest = self._consumer.consume(num_messages=self.config.max_batch_size - 1, timeout=0)
+        return self._process_messages([first, *rest], handler)
 
     def run(self, handler: Callable[[KafkaRecord], None], stop: Callable[[], bool]) -> None:
         """Consume batches until ``stop`` returns true. Exceptions intentionally escape."""

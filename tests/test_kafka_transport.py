@@ -318,13 +318,17 @@ class KafkaTransportTests(TransportTestCase):
 
 
 class BatchProcessingTests(TransportTestCase):
+    def queue(self, *messages: object) -> None:
+        self.consumer.poll.return_value, *rest = messages
+        self.consumer.consume.return_value = rest
+
     def test_batch_is_flushed_and_committed_once_at_the_highest_offsets(self) -> None:
         self.transport.start()
-        self.consumer.consume.return_value = [
+        self.queue(
             self.message(result_envelope(), partition=0, offset=7),
             self.message(result_envelope(), partition=1, offset=3),
             self.message(result_envelope(), partition=0, offset=8),
-        ]
+        )
         handled: list[str] = []
 
         consumed = self.transport.process_batch(lambda record: handled.append(record.idempotency_key))
@@ -336,14 +340,22 @@ class BatchProcessingTests(TransportTestCase):
             sorted(self.committed_offsets()),
             [("thor.result.lex", 0, 9), ("thor.result.lex", 1, 4)],
         )
-        self.consumer.consume.assert_called_once_with(num_messages=500, timeout=1.0)
+        self.consumer.poll.assert_called_once_with(1.0)
+        self.consumer.consume.assert_called_once_with(num_messages=499, timeout=0)
+
+    def test_idle_poll_does_not_wait_for_a_full_batch(self) -> None:
+        self.transport.start()
+        self.consumer.poll.return_value = None
+
+        self.assertEqual(self.transport.process_batch(Mock()), 0)
+        self.consumer.consume.assert_not_called()
 
     def test_failure_inside_a_batch_commits_nothing(self) -> None:
         self.transport.start()
-        self.consumer.consume.return_value = [
+        self.queue(
             self.message(result_envelope(), offset=1),
             self.message(result_envelope(), offset=2),
-        ]
+        )
         calls: list[int] = []
 
         def handler(record: object) -> None:
@@ -370,10 +382,10 @@ class BatchProcessingTests(TransportTestCase):
                 dead_letter_topic="thor.dlq",
             )
         )
-        self.consumer.consume.return_value = [
+        self.queue(
             self.message(result_envelope(), key=b"forged.com", offset=5),
             self.message(result_envelope(), offset=6),
-        ]
+        )
         handler = Mock()
 
         self.assertEqual(transport.process_batch(handler), 2)
