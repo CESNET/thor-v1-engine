@@ -19,6 +19,15 @@ log = logging.getLogger(__name__)
 ARTIFACT_SCHEMA_VERSION = 1
 CURRENT_FILE = "current.json"
 
+# Service argument types a compiled flow may declare in accepted_args.
+ARG_TYPES: dict[str, Callable[[Any], bool]] = {
+    "string": lambda value: isinstance(value, str),
+    "number": lambda value: type(value) in (int, float),
+    "boolean": lambda value: type(value) is bool,
+    "null": lambda value: value is None,
+    "collection": lambda value: isinstance(value, list),
+}
+
 
 class FlowError(ValueError):
     """A flow artifact is malformed or cannot be deployed."""
@@ -39,6 +48,7 @@ class Node:
     scope: str | None
     service: str | None = None
     args: Mapping[str, Any] = field(default_factory=dict)
+    accepted_args: Mapping[str, str] | None = None
     condition: Mapping[str, Any] | None = None
     case: str | None = None
     on_pass: str | None = None
@@ -55,6 +65,7 @@ class Node:
             scope=raw["scope"],
             service=raw.get("service"),
             args=dict(raw.get("args") or {}),
+            accepted_args=raw.get("accepted_args"),
             condition=raw.get("condition"),
             case=raw.get("case"),
             on_pass=raw.get("on_pass"),
@@ -71,6 +82,11 @@ class Node:
         if self.kind == "task":
             if not self.service:
                 raise FlowError(f"{self.id}: task has no service")
+            if self.accepted_args is not None:
+                if unknown := set(self.accepted_args.values()) - ARG_TYPES.keys():
+                    raise FlowError(f"{self.id}: unknown argument types {sorted(unknown)}")
+                if undeclared := self.args.keys() - self.accepted_args.keys():
+                    raise FlowError(f"{self.id}: args missing from accepted_args: {sorted(undeclared)}")
         elif self.kind == "gate":
             if not self.on_pass or not self.on_halt:
                 raise FlowError(f"{self.id}: gate needs on_pass and on_halt")
@@ -83,6 +99,22 @@ class Node:
         relative = [key for key in self.wait_for_facts if key.startswith(".")]
         if relative:
             raise FlowError(f"{self.id}: relative keys outside a scatter: {relative}")
+
+    def overrides(self, domain_args: Mapping[str, Any]) -> dict[str, Any]:
+        """Domain args the service takes: declared names whose values have the declared type."""
+        if self.accepted_args is None:
+            # Compiled before accepted_args existed: no types, any value for an arg the flow sets.
+            return {name: value for name, value in domain_args.items() if name in self.args}
+        return {
+            name: value
+            for name, value in domain_args.items()
+            if name in self.accepted_args and ARG_TYPES[self.accepted_args[name]](value)
+        }
+
+    def mistyped_args(self, domain_args: Mapping[str, Any]) -> list[str]:
+        """Declared args whose domain value has the wrong type and is therefore ignored."""
+        taken = self.overrides(domain_args)
+        return [name for name in domain_args if name in (self.accepted_args or {}) and name not in taken]
 
     @property
     def outputs(self) -> tuple[str, ...]:

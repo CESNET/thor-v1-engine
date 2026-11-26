@@ -53,6 +53,18 @@ class EnlistTests(SchedulerTestCase):
         self.assertEqual(self.doc["settled"]["task:dns"]["status"], "running")
         self.assertEqual(self.outputs.tracked, [("Example.com", "v1")])
 
+    def test_domain_args_are_checked_against_the_declared_args(self) -> None:
+        dns = task("dns", wait=["dn"], produces=["a"], args={"timeout": 5})
+        self.flows.deploy(
+            Flow.from_artifact(artifact("typed", [{**dns, "accepted_args": {"timeout": "number", "mx": "boolean"}}]))
+        )
+
+        with self.assertLogs("thor_engine.scheduler", "WARNING") as logs:
+            self.handle(self.records.enlist(args={"timeout": "9", "mx": True, "unrelated": 1}))
+
+        self.assertEqual(self.outputs.dispatches[0].data["args"], {"timeout": 5, "mx": True})
+        self.assertIn("task:dns ignored: timeout", logs.output[0])
+
     def test_repeated_enlist_is_ignored(self) -> None:
         self.handle(self.records.enlist(), self.records.enlist())
 

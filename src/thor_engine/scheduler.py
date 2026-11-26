@@ -311,6 +311,10 @@ class _Step:
                 queue.extend(self._start_task(node))
 
     def _start_task(self, node: Node) -> list[Node]:
+        if mistyped := node.mistyped_args(self.doc["args"]):
+            log.warning(
+                "contract violation: domain args of the wrong type for %s ignored: %s", node.id, ", ".join(mistyped)
+            )
         size = len(json.dumps(_payload(self.doc, node), separators=(",", ":"), ensure_ascii=False).encode())
         if size > self._max_dispatch_bytes:
             # Spec: an oversized dispatch is dropped with a warning instead of
@@ -379,11 +383,8 @@ class _Step:
 
 
 def _payload(doc: dict, node: Node) -> dict[str, Any]:
-    # The artifact carries resolved args only, so the service's declared args
-    # are approximated by the keys it has. Domain values win over flow values.
-    domain_args = doc["args"]
     return {
-        "args": {**node.args, **{name: value for name, value in domain_args.items() if name in node.args}},
+        "args": {**node.args, **node.overrides(doc["args"])},
         "facts": {key: lookup(doc, key) for key in node.wait_for_facts},
     }
 

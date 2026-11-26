@@ -94,6 +94,17 @@ class FlowTests(unittest.TestCase):
         with self.assertRaisesRegex(FlowError, "task:ghost"):
             Flow.from_artifact(broken)
 
+    def test_rejects_accepted_args_that_do_not_describe_the_args(self) -> None:
+        cases = {
+            "unknown argument types": {"timeout": "duration"},
+            "args missing from accepted_args": {},
+        }
+        for message, accepted in cases.items():
+            broken = copy.deepcopy(artifact())
+            broken["nodes"][0].update(args={"timeout": 5}, accepted_args=accepted)
+            with self.subTest(message), self.assertRaisesRegex(FlowError, message):
+                Flow.from_artifact(broken)
+
     def test_rejects_malformed_nodes_and_conditions(self) -> None:
         missing_field = copy.deepcopy(artifact())
         del missing_field["nodes"][0]["produces"]
