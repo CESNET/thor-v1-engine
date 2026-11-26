@@ -47,6 +47,8 @@ def _result_for(dispatch: dict[str, Any], flow: Flow, values: dict[str, Any]) ->
         "occurred_at": utc_timestamp(),
         "data": {
             "node_id": data["node_id"],
+            "index_path": data["index_path"],
+            "flow_version": data["flow_version"],
             "service": service,
             "outcome": "success",
             "facts": {name: values.get(name, DEFAULT_FACT_VALUE) for name in produces},

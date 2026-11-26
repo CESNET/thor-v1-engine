@@ -51,6 +51,7 @@ def dispatch_envelope() -> Envelope:
         occurred_at="2026-08-19T09:30:02Z",
         data={
             "node_id": "task:next",
+            "index_path": [],
             "service": "lex",
             "flow_version": "flow-1",
             "args": {},
@@ -90,6 +91,20 @@ class EnvelopeTests(unittest.TestCase):
         for case, payload in payloads.items():
             with self.subTest(case), self.assertRaises(KafkaContractError):
                 Envelope.from_json_bytes(payload)
+
+    def test_rejects_a_malformed_index_path(self) -> None:
+        for envelope, index_path in (
+            (dispatch_envelope(), None),
+            (result_envelope(), [-1]),
+            (result_envelope(), [True]),
+        ):
+            payload = envelope.as_dict()
+            payload["data"] = {**payload["data"], "index_path": index_path}
+            with (
+                self.subTest(type=envelope.type, index_path=index_path),
+                self.assertRaisesRegex(KafkaContractError, "index_path"),
+            ):
+                Envelope.from_json_bytes(json.dumps(payload).encode())
 
     def test_rejects_non_utc_event_timestamp(self) -> None:
         payload = {

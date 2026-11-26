@@ -43,6 +43,7 @@ class EnlistTests(SchedulerTestCase):
             dict(dispatch.data),
             {
                 "node_id": "task:dns",
+                "index_path": [],
                 "service": "dns",
                 "flow_version": "v1",
                 "args": {"timeout": 9},
@@ -177,6 +178,17 @@ class ResultTests(SchedulerTestCase):
 
         self.assertNotIn("dns", self.doc)
         self.assertEqual(self.doc["settled"]["task:dns"]["status"], "running")
+
+    def test_result_must_match_the_dispatched_instance(self) -> None:
+        self.handle(self.records.enlist())
+
+        for identity in ({"index_path": [0]}, {"flow_version": "v2"}):
+            with self.subTest(**identity):
+                self.handle(self.records.result("dns", {"a_records": [1]}, **identity))
+                self.assertNotIn("dns", self.doc)
+
+        self.handle(self.records.result("dns", {"a_records": [1]}, index_path=[], flow_version="v1"))
+        self.assertEqual(self.doc["dns"], {"a_records": [1]})
 
     def test_result_for_an_unknown_domain_is_dropped(self) -> None:
         self.handle(self.records.result("dns", {"a_records": []}))

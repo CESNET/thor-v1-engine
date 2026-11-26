@@ -74,7 +74,7 @@ class Records:
     def enlist(self, args: dict | None = None) -> KafkaRecord:
         return self._record("thor.enlist", "domain.enlist", {"origin": "feed:test", "args": args or {}})
 
-    def result(self, service: str, facts: dict | None = None, outcome: str = "success") -> KafkaRecord:
+    def result(self, service: str, facts: dict | None = None, outcome: str = "success", **identity: Any) -> KafkaRecord:
         error = {"code": "boom", "message": "failed"} if outcome == "error" else None
         return self._record(
             f"thor.result.{service}",
@@ -86,6 +86,7 @@ class Records:
                 "facts": facts or {},
                 "error": error,
                 "attempts": 1,
+                **identity,
             },
         )
 

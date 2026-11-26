@@ -785,6 +785,7 @@ def _validate_message_data(message_type: str, data: Mapping[str, Any]) -> None:
         _require_object(data.get("args"), "data.args")
     elif message_type == "service.dispatch":
         _require_string(data.get("node_id"), "data.node_id")
+        _require_index_path(data.get("index_path"))
         _validate_service_name(data.get("service"))
         _require_string(data.get("flow_version"), "data.flow_version")
         _require_object(data.get("args"), "data.args")
@@ -792,6 +793,10 @@ def _validate_message_data(message_type: str, data: Mapping[str, Any]) -> None:
     elif message_type == "service.result":
         _require_string(data.get("node_id"), "data.node_id")
         _validate_service_name(data.get("service"))
+        if "index_path" in data:
+            _require_index_path(data["index_path"])
+        if "flow_version" in data:
+            _require_string(data["flow_version"], "data.flow_version")
         outcome = _require_string(data.get("outcome"), "data.outcome")
         if outcome not in {"success", "error", "skip"}:
             raise KafkaContractError("data.outcome must be success, error, or skip")
@@ -848,6 +853,11 @@ def _validate_message_data(message_type: str, data: Mapping[str, Any]) -> None:
                 )
         elif verdict is None or gate is None:
             raise KafkaContractError("halted finish events require a verdict and verdict_gate")
+
+
+def _require_index_path(value: Any) -> None:
+    if not isinstance(value, list) or any(type(index) is not int or index < 0 for index in value):
+        raise KafkaContractError("data.index_path must be an array of non-negative integers")
 
 
 def _require_string(value: Any, field_name: str) -> str:

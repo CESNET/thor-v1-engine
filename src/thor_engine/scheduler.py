@@ -138,6 +138,7 @@ class Scheduler:
             occurred_at=step.now,
             data={
                 "node_id": node.id,
+                "index_path": [],  # scatter is not supported yet, so every instance is a root one
                 "service": node.service,
                 "flow_version": step.flow.version,
                 **_payload(doc, node),
@@ -246,6 +247,17 @@ class _Step:
             return False
         if envelope.correlation_id != self._engine.get("correlation_id"):
             log.warning("dropping %s for %s: it belongs to another run", _describe(envelope), envelope.domain)
+            return False
+        # Services written before results echoed their dispatch may leave these out.
+        pinned = self.doc["flow_version"]
+        if data.get("flow_version", pinned) != pinned or data.get("index_path", []) != []:
+            log.warning(
+                "contract violation: %s for %s does not match its dispatch (flow_version %r, index_path %r), dropped",
+                _describe(envelope),
+                envelope.domain,
+                data.get("flow_version"),
+                data.get("index_path"),
+            )
             return False
         node = self.flow.nodes.get(data["node_id"])
         entry = self._settled.get(data["node_id"], {})
