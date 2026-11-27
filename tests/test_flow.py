@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 import tempfile
 import unittest
@@ -106,7 +107,7 @@ class FlowTests(unittest.TestCase):
                 Flow.from_artifact(broken)
 
     def test_rejects_a_timeout_that_is_not_a_positive_number(self) -> None:
-        for timeout in (0, -5, "30s", True):
+        for timeout in (0, -5, "30s", True, math.inf, math.nan, 1e15):
             broken = copy.deepcopy(artifact())
             broken["nodes"][0]["timeout_ms"] = timeout
             with self.subTest(timeout=timeout), self.assertRaisesRegex(FlowError, "timeout_ms"):

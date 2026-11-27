@@ -18,6 +18,8 @@ log = logging.getLogger(__name__)
 
 ARTIFACT_SCHEMA_VERSION = 1
 CURRENT_FILE = "current.json"
+# A year. Anything longer is a typo, and Infinity or 1e300 would only fail on dispatch.
+MAX_TIMEOUT_MS = 365 * 24 * 3600 * 1000
 
 # Service argument types a compiled flow may declare in accepted_args.
 ARG_TYPES: dict[str, Callable[[Any], bool]] = {
@@ -84,8 +86,10 @@ class Node:
         if self.kind == "task":
             if not self.service:
                 raise FlowError(f"{self.id}: task has no service")
-            if self.timeout_ms is not None and (type(self.timeout_ms) not in (int, float) or self.timeout_ms <= 0):
-                raise FlowError(f"{self.id}: timeout_ms must be a positive number")
+            if self.timeout_ms is not None and (
+                type(self.timeout_ms) not in (int, float) or not 0 < self.timeout_ms <= MAX_TIMEOUT_MS
+            ):
+                raise FlowError(f"{self.id}: timeout_ms must be a positive number of at most a year")
             if self.accepted_args is not None:
                 if unknown := set(self.accepted_args.values()) - ARG_TYPES.keys():
                     raise FlowError(f"{self.id}: unknown argument types {sorted(unknown)}")
