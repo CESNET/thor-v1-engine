@@ -57,8 +57,8 @@ step "dom visual" {
 
 gate "dom visual short circuit" case="malicious" {
     any {
-        eval dom_clf.label eq="malicious"
-        eval visual_clf.label eq="malicious"
+        eval dom_label eq="malicious"
+        eval visual_label eq="malicious"
     }
 }
 

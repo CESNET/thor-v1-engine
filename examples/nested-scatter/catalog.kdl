@@ -1,0 +1,17 @@
+service dns_collector {
+    requires-facts dn
+    provides-facts (collection)answers
+    scope dns
+    timeout 10000
+}
+service ip_collector {
+    requires-facts .ip
+    provides-facts (number)risk
+    scope .
+    timeout 5000
+}
+service summarize {
+    requires-facts dns.answers
+    provides-facts summary
+    timeout 5000
+}

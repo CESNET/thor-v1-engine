@@ -1,0 +1,134 @@
+{
+  "schema_version": 1,
+  "version": "75af0f0ad047eca96bd109186022c6d39267d9a9a935b3a9eabca42df81fe9a9",
+  "nodes": [
+    {
+      "id": "task:dns_collector",
+      "kind": "task",
+      "wait_for_facts": [
+        "dn"
+      ],
+      "wait_for_settled": [],
+      "produces": [
+        "answers"
+      ],
+      "scope": "dns",
+      "service": "dns_collector",
+      "parent_scatter": null,
+      "timeout_ms": 10000,
+      "accepted_args": {}
+    },
+    {
+      "id": "scatter:dns.answers",
+      "kind": "scatter",
+      "wait_for_facts": [
+        "dns.answers"
+      ],
+      "wait_for_settled": [],
+      "produces": [],
+      "scope": null,
+      "parent_scatter": null,
+      "scatter_collection": "dns.answers",
+      "children": [
+        "scatter:.addresses"
+      ]
+    },
+    {
+      "id": "scatter:.addresses",
+      "kind": "scatter",
+      "wait_for_facts": [
+        ".addresses"
+      ],
+      "wait_for_settled": [],
+      "produces": [],
+      "scope": null,
+      "parent_scatter": "scatter:dns.answers",
+      "scatter_collection": ".addresses",
+      "children": [
+        "task:ip_collector"
+      ]
+    },
+    {
+      "id": "task:ip_collector",
+      "kind": "task",
+      "wait_for_facts": [
+        ".ip"
+      ],
+      "wait_for_settled": [],
+      "produces": [
+        "risk"
+      ],
+      "scope": ".",
+      "service": "ip_collector",
+      "parent_scatter": "scatter:.addresses",
+      "timeout_ms": 5000,
+      "accepted_args": {}
+    },
+    {
+      "id": "task:summarize",
+      "kind": "task",
+      "wait_for_facts": [
+        "dns.answers"
+      ],
+      "wait_for_settled": [
+        "scatter:dns.answers"
+      ],
+      "produces": [
+        "summary"
+      ],
+      "scope": null,
+      "service": "summarize",
+      "parent_scatter": null,
+      "timeout_ms": 5000,
+      "accepted_args": {}
+    },
+    {
+      "id": "gate:high-risk-address",
+      "kind": "gate",
+      "wait_for_facts": [],
+      "wait_for_settled": [
+        "task:dns_collector",
+        "scatter:dns.answers",
+        "task:summarize"
+      ],
+      "produces": [
+        "gate-pass:high-risk-address"
+      ],
+      "scope": null,
+      "case": "malicious",
+      "condition": {
+        "op": "all",
+        "operands": [
+          {
+            "op": "any",
+            "key": "dns.answers",
+            "operands": [
+              {
+                "op": "any",
+                "key": ".addresses",
+                "operands": [
+                  {
+                    "op": "eval",
+                    "key": ".risk",
+                    "gte": 0.9
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "on_pass": "gate-pass:high-risk-address",
+      "on_halt": "malicious"
+    }
+  ],
+  "triggers": {
+    "dn": [
+      "task:dns_collector"
+    ],
+    "dns.answers": [
+      "scatter:dns.answers",
+      "task:summarize"
+    ]
+  }
+}
