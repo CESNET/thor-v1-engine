@@ -8,6 +8,7 @@ itself.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
@@ -16,8 +17,11 @@ class ConditionError(ValueError):
     """A compiled condition is malformed."""
 
 
+log = logging.getLogger(__name__)
+
 MISSING = object()
 _GROUP_OPS = {"all": all, "any": any}
+_ORDERED_OPS = ("lt", "lte", "gt", "gte")
 
 
 def _is_number(value: Any) -> bool:
@@ -90,6 +94,8 @@ def validate(condition: Any) -> None:
             raise ConditionError("unknown eval operators: " + ", ".join(sorted(unknown)))
         if "exists" in condition and not isinstance(condition["exists"], bool):
             raise ConditionError("exists takes a boolean")
+        if any(name in condition and not _is_number(condition[name]) for name in _ORDERED_OPS):
+            raise ConditionError(f"{', '.join(_ORDERED_OPS)} take a number")
     else:
         raise ConditionError(f"unknown condition op {op!r}")
 
@@ -128,6 +134,16 @@ class _Evaluation:
                 holds = self._contains(expected, value, element)
             else:
                 holds = _COMPARATORS[name](value, expected)
+                if name in _ORDERED_OPS and not _is_number(value):
+                    # A service sending "0.95" for a score would otherwise keep the gate open unnoticed.
+                    log.warning(
+                        "%s: %s is %.60r, not a number, so %s %s is false",
+                        self._document.get("dn"),
+                        condition["key"],
+                        value,
+                        name,
+                        expected,
+                    )
             if not holds:
                 return False
         return True
