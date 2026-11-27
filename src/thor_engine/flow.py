@@ -49,6 +49,7 @@ class Node:
     service: str | None = None
     args: Mapping[str, Any] = field(default_factory=dict)
     accepted_args: Mapping[str, str] | None = None
+    timeout_ms: float | None = None
     condition: Mapping[str, Any] | None = None
     case: str | None = None
     on_pass: str | None = None
@@ -66,6 +67,7 @@ class Node:
             service=raw.get("service"),
             args=dict(raw.get("args") or {}),
             accepted_args=raw.get("accepted_args"),
+            timeout_ms=raw.get("timeout_ms"),
             condition=raw.get("condition"),
             case=raw.get("case"),
             on_pass=raw.get("on_pass"),
@@ -82,6 +84,8 @@ class Node:
         if self.kind == "task":
             if not self.service:
                 raise FlowError(f"{self.id}: task has no service")
+            if self.timeout_ms is not None and (type(self.timeout_ms) not in (int, float) or self.timeout_ms <= 0):
+                raise FlowError(f"{self.id}: timeout_ms must be a positive number")
             if self.accepted_args is not None:
                 if unknown := set(self.accepted_args.values()) - ARG_TYPES.keys():
                     raise FlowError(f"{self.id}: unknown argument types {sorted(unknown)}")

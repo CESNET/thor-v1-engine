@@ -17,6 +17,7 @@ from thor_engine.flow import FlowDirectory, FlowRegistry
 from thor_engine.kafka_transport import KafkaDeliveryError, KafkaTransport, KafkaTransportConfig
 from thor_engine.scheduler import DEFAULT_MAX_DISPATCH_BYTES, Scheduler
 from thor_engine.store import DragonflyFactStoreAdapter, StaleDomainEvictor
+from thor_engine.timeouts import TimeoutSweeper
 
 log = logging.getLogger(__name__)
 
@@ -50,12 +51,14 @@ class Engine:
         evictor: StaleDomainEvictor | None = None,
         store: DragonflyFactStoreAdapter | None = None,
         retry_delay: float = 1.0,
+        sweeper: TimeoutSweeper | None = None,
     ) -> None:
         self.flows = flows
         self._connect = connect
         self._retry_delay = retry_delay
         self._evictor = evictor
         self._store = store
+        self._sweeper = sweeper
         self._stop = threading.Event()
 
     @classmethod
@@ -81,7 +84,7 @@ class Engine:
             if config.evict_after_seconds > 0
             else None
         )
-        return cls(flows, connect, evictor, store)
+        return cls(flows, connect, evictor, store, sweeper=TimeoutSweeper(flows, store))
 
     def run(self) -> None:
         """Consume until :meth:`stop` is called.
@@ -103,7 +106,10 @@ class Engine:
                 transport, scheduler = self._connect()
                 try:
                     with transport:
-                        transport.run(scheduler.handle, stop=self._stop.is_set)
+                        while not self._stop.is_set():
+                            transport.process_batch(scheduler.handle)
+                            if self._sweeper is not None:
+                                self._sweeper.sweep(transport)
                 except TRANSIENT_ERRORS as exc:
                     if time.monotonic() - started > MAX_RETRY_DELAY:
                         delay = self._retry_delay

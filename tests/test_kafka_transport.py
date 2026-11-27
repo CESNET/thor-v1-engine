@@ -332,6 +332,13 @@ class KafkaTransportTests(TransportTestCase):
         self.consumer.commit.assert_not_called()
 
 
+class TimeoutPublishingTests(TransportTestCase):
+    def test_timeout_result_goes_to_the_service_result_topic(self) -> None:
+        self.transport.publish_timeout(result_envelope())
+
+        self.assertEqual(self.producer.produce.call_args.kwargs["topic"], "thor.result.lex")
+
+
 class BatchProcessingTests(TransportTestCase):
     def queue(self, *messages: object) -> None:
         self.consumer.poll.return_value, *rest = messages

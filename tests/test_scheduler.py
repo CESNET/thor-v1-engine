@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import unittest
+from datetime import UTC, datetime
 
 from engine_support import MemoryStore, RecordingOutputs, Records, artifact, gate, staged_flow, task
 
@@ -64,6 +65,15 @@ class EnlistTests(SchedulerTestCase):
 
         self.assertEqual(self.outputs.dispatches[0].data["args"], {"timeout": 5, "mx": True})
         self.assertIn("task:dns ignored: timeout", logs.output[0])
+
+    def test_dispatch_records_the_deadline_of_its_timeout(self) -> None:
+        self.flows.deploy(
+            Flow.from_artifact(artifact("timed", [task("dns", wait=["dn"], produces=["a"], timeout_ms=1500)]))
+        )
+
+        self.handle(self.records.enlist())
+
+        self.assertEqual(self.doc["settled"]["task:dns"]["deadline"], "2026-08-19T09:30:06.500Z")
 
     def test_repeated_enlist_is_ignored(self) -> None:
         self.handle(self.records.enlist(), self.records.enlist())
@@ -131,6 +141,7 @@ class ResultTests(SchedulerTestCase):
         )
 
         self.assertEqual(self.doc["settled"]["task:dns"]["status"], "failed")
+        self.assertEqual(self.doc["settled"]["task:dns"]["reason"], "boom")
         self.assertEqual(self.doc["settled"]["task:report"]["status"], "skipped")
         self.assertEqual(self.doc["state"], "exhausted")
         self.assertIsNone(self.doc["verdict"])
@@ -288,6 +299,18 @@ class ReplayTests(SchedulerTestCase):
         self.assertEqual(self.store.writes, writes)
         self.assertEqual(self.outputs.dispatched_nodes(), ["task:dns", "task:lex"] * 2)
         self.assertEqual(self.outputs.tracked, [("Example.com", "v1")])
+
+    def test_replayed_dispatch_restarts_its_timeout(self) -> None:
+        self.flows.deploy(
+            Flow.from_artifact(artifact("timed", [task("dns", wait=["dn"], produces=["a"], timeout_ms=1500)]))
+        )
+        enlist = self.records.enlist()
+        self.handle(enlist, enlist)
+
+        self.assertEqual(
+            self.store.restarted,
+            [("Example.com", "task:dns", datetime(2026, 8, 19, 9, 30, 6, 500_000, UTC).timestamp())],
+        )
 
     def test_replayed_record_resends_its_finish(self) -> None:
         verdict = self.records.result("lex", {"lex_score": 0.99})

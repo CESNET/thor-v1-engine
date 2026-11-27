@@ -105,6 +105,13 @@ class FlowTests(unittest.TestCase):
             with self.subTest(message), self.assertRaisesRegex(FlowError, message):
                 Flow.from_artifact(broken)
 
+    def test_rejects_a_timeout_that_is_not_a_positive_number(self) -> None:
+        for timeout in (0, -5, "30s", True):
+            broken = copy.deepcopy(artifact())
+            broken["nodes"][0]["timeout_ms"] = timeout
+            with self.subTest(timeout=timeout), self.assertRaisesRegex(FlowError, "timeout_ms"):
+                Flow.from_artifact(broken)
+
     def test_rejects_malformed_nodes_and_conditions(self) -> None:
         missing_field = copy.deepcopy(artifact())
         del missing_field["nodes"][0]["produces"]

@@ -23,10 +23,11 @@ class FakeTransport:
     def __exit__(self, *_: object) -> None:
         self.closed = True
 
-    def run(self, handler: object, stop: object) -> None:
+    def process_batch(self, handler: object) -> int:
         if self._failure is not None:
             raise self._failure
         self._engine.stop()
+        return 0
 
 
 class EngineTests(unittest.TestCase):
@@ -39,9 +40,17 @@ class EngineTests(unittest.TestCase):
             return transports[-1], Mock()
 
         flows = FlowRegistry.of([Flow.from_artifact(staged_flow())])
-        engine = Engine(flows, connect, store=Mock(), retry_delay=0)
+        engine = Engine(flows, connect, store=Mock(), retry_delay=0, sweeper=self.sweeper)
         engine.run()
         return transports
+
+    def setUp(self) -> None:
+        self.sweeper = Mock()
+
+    def test_sweeps_timeouts_between_batches(self) -> None:
+        [transport] = self.run_engine(None)
+
+        self.sweeper.sweep.assert_called_once_with(transport)
 
     def test_reconnects_after_a_kafka_outage(self) -> None:
         transports = self.run_engine(KafkaException("broker down"), None)

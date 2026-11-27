@@ -15,6 +15,7 @@ import logging
 from collections import deque
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import suppress
+from datetime import datetime, timedelta
 from functools import cached_property
 from typing import Any, Protocol
 
@@ -47,6 +48,8 @@ class DomainStore(Protocol):
     def apply_document_update(self, dn: str, update_fn: Callable[[dict], Any]) -> dict: ...
 
     def store_key(self, dn: str) -> str: ...
+
+    def restart_deadline(self, dn: str, node_id: str, deadline: float) -> None: ...
 
 
 class Outputs(Protocol):
@@ -123,7 +126,11 @@ class Scheduler:
             self._outputs.record_late_result_drop(envelope, flow_version=doc["flow_version"])
             return
         for node_id in step.dispatches:
-            self._outputs.publish_dispatch(self._dispatch(step, doc, step.flow.nodes[node_id]))
+            node = step.flow.nodes[node_id]
+            self._outputs.publish_dispatch(self._dispatch(step, doc, node))
+            if step.replayed and node.timeout_ms is not None:
+                # The first send may never have left; the timeout counts from this one.
+                self._store.restart_deadline(envelope.domain, node_id, _deadline(step.now, node.timeout_ms).timestamp())
         if step.finished:
             self._outputs.publish_finish(self._finish(step, doc))
         elif step.enlisted:
@@ -181,6 +188,7 @@ class _Step:
         self.finished = False
         self.enlisted = False
         self.late = False
+        self.replayed = False
         self._settled: dict[str, dict[str, Any]] = doc.setdefault("settled", {})
         self._engine: dict[str, Any] = doc.setdefault("engine", {"consumed": {}})
         self._partition = f"{record.topic}:{record.partition}"
@@ -218,6 +226,7 @@ class _Step:
     def _replay(self) -> None:
         key = self.record.idempotency_key
         log.info("replayed %s for %s, re-sending its outputs", key, self.doc["dn"])
+        self.replayed = True
         if self.doc["state"] == "running":
             self.dispatches = [
                 node_id
@@ -274,6 +283,8 @@ class _Step:
         settlement = {"attempts": data["attempts"]}
         if "retry_log" in data:
             settlement["retry_log"] = data["retry_log"]
+        if data["error"] is not None:
+            settlement["reason"] = data["error"]["code"]
         self._settle(node, _OUTCOME_STATUS[data["outcome"]], **settlement)
         self._advance(self._after_settlement(node, written))
         return True
@@ -328,7 +339,11 @@ class _Step:
             )
             self._settle(node, "failed", reason=f"dispatch of {size} bytes exceeds the limit")
             return self._after_settlement(node, ())
-        self._settled[node.id] = {"status": RUNNING, "at": self.now, "by": self.record.idempotency_key}
+        entry = {"status": RUNNING, "at": self.now, "by": self.record.idempotency_key}
+        if node.timeout_ms is not None:
+            deadline = _deadline(self.now, node.timeout_ms)
+            entry["deadline"] = deadline.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        self._settled[node.id] = entry
         self.dispatches.append(node.id)
         return []
 
@@ -380,6 +395,10 @@ class _Step:
             and all(self._is_settled(producer) for producer in self.flow.producers_of(key))
             for key in node.wait_for_facts
         )
+
+
+def _deadline(now: str, timeout_ms: float) -> datetime:
+    return datetime.fromisoformat(now) + timedelta(milliseconds=timeout_ms)
 
 
 def _payload(doc: dict, node: Node) -> dict[str, Any]:

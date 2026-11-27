@@ -19,6 +19,7 @@ class MemoryStore:
     def __init__(self) -> None:
         self.documents: dict[str, dict] = {}
         self.writes = 0
+        self.restarted: list[tuple[str, str, float]] = []
 
     def enlist_domain(self, dn: str, origin: str, args: dict, enlisted_at: str, flow_version: str) -> None:
         dn = FactStoreAdapter.normalize_dn(dn)
@@ -35,6 +36,9 @@ class MemoryStore:
             self.documents[dn] = document
             self.writes += 1
         return document
+
+    def restart_deadline(self, dn: str, node_id: str, deadline: float) -> None:
+        self.restarted.append((dn, node_id, deadline))
 
     def document(self, dn: str) -> dict:
         return self.documents[FactStoreAdapter.normalize_dn(dn)]

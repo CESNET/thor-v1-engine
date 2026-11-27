@@ -280,6 +280,12 @@ class KafkaTransport:
             raise KafkaContractError(f"unknown service in dispatch: {service}")
         self._publish(f"{DISPATCH_TOPIC_PREFIX}{service}", envelope)
 
+    def publish_timeout(self, envelope: Envelope) -> None:
+        """Queue the engine's timeout result; it is consumed back like the service's own."""
+        if envelope.type != "service.result":
+            raise KafkaContractError("publish_timeout requires service.result")
+        self._publish(f"{RESULT_TOPIC_PREFIX}{envelope.data['service']}", envelope)
+
     def publish_finish(self, envelope: Envelope) -> None:
         if envelope.type != "domain.finish":
             raise KafkaContractError("publish_finish requires domain.finish")
@@ -486,7 +492,7 @@ class KafkaTransport:
 
     def _publish(self, topic: str, envelope: Envelope) -> None:
         self._ensure_open()
-        allowed = set(self.output_topics)
+        allowed = {*self.output_topics, *self.input_topics} - {ENLIST_TOPIC}
         if topic not in allowed:
             raise KafkaContractError(f"topic {topic!r} is not a configured engine output")
         self._produce(
