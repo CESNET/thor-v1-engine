@@ -1084,9 +1084,12 @@ not the full fact set — the copier reads the store via `store_key`.
   `thor.finish` can therefore rely on the domain's fact document being
   durable and complete in the store — this is what makes the downstream
   copy to result storage safe without an extra availability check.
-- **Exactly one finish event per domain.** Produced after the terminal
-  store write; late results arriving after it are dropped (see
-  [Late-result rule](#late-result-rule)).
+- **One completion per domain run.** If the engine reprocesses the input
+  record that completed the run, it may publish the same `domain.finish`
+  event again with the same event `id`. Consumers must count that completion
+  only once and handle repeated deliveries idempotently, including when
+  copying results or triggering alerts. New results arriving after completion
+  are dropped (see [Late-result rule](#late-result-rule)).
 - **Exhausted domains finish too.** A domain that exhausts all evidence
   (no nodes left, no gate halted) finishes with `state:exhausted`,
   `verdict:null`, `verdict_gate:null`.
