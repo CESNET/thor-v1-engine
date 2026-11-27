@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Callable
+from datetime import datetime
 from typing import Protocol
 
 from thor_engine.flow import FlowRegistry
@@ -57,21 +58,24 @@ class TimeoutSweeper:
         if len(claimed) < CLAIM_LIMIT:
             # Otherwise more are due: sweep again after the next batch.
             self._next_sweep = now + self._interval
-        results = [result for dn, node_id in claimed if (result := self._timeout_result(dn, node_id)) is not None]
+        results = [result for dn, node_id in claimed if (result := self._timeout_result(dn, node_id, now)) is not None]
         for result in results:
             outputs.publish_timeout(result)
         if results:
             outputs.flush()
         return len(results)
 
-    def _timeout_result(self, dn: str, node_id: str) -> Envelope | None:
+    def _timeout_result(self, dn: str, node_id: str, now: float) -> Envelope | None:
         try:
             doc = self._store.get_document(dn)
         except DomainNotEnlistedError:
             doc = {}
-        if doc.get("settled", {}).get(node_id, {}).get("status") != RUNNING:
+        entry = doc.get("settled", {}).get(node_id, {})
+        if entry.get("status") != RUNNING or "deadline" not in entry:
             self._store.forget_deadline(dn, node_id)
             return None
+        if datetime.fromisoformat(entry["deadline"]).timestamp() > now:
+            return None  # a replayed dispatch moved the deadline after the claim
         flow = self._flows.get(doc["flow_version"])
         if flow is None:
             log.warning("cannot time out %s of %s: flow %s is not loaded", node_id, dn, doc["flow_version"])
@@ -93,5 +97,7 @@ class TimeoutSweeper:
                 "facts": {},
                 "error": {"code": "timeout", "message": f"no result within {node.timeout_ms:g} ms"},
                 "attempts": 1,
+                # Ties the timeout to this dispatch; the engine ignores it once the dispatch is re-sent.
+                "deadline": entry["deadline"],
             },
         )

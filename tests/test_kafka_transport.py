@@ -116,6 +116,13 @@ class EnvelopeTests(unittest.TestCase):
         with self.assertRaisesRegex(KafkaContractError, "UTC timestamp"):
             Envelope.from_json_bytes(json.dumps(payload).encode("utf-8"))
 
+    def test_rejects_a_timeout_deadline_that_is_not_a_utc_timestamp(self) -> None:
+        payload = result_envelope().as_dict()
+        payload["data"] = {**payload["data"], "deadline": "in five seconds"}
+
+        with self.assertRaisesRegex(KafkaContractError, "data.deadline"):
+            Envelope.from_json_bytes(json.dumps(payload).encode("utf-8"))
+
 
 class TransportTestCase(unittest.TestCase):
     def setUp(self) -> None:

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import copy
 import unittest
-from datetime import UTC, datetime
 from unittest.mock import patch
 
 from engine_support import MemoryStore, RecordingOutputs, Records, artifact, gate, staged_flow, task
@@ -327,12 +326,12 @@ class ReplayTests(SchedulerTestCase):
             Flow.from_artifact(artifact("timed", [task("dns", wait=["dn"], produces=["a"], timeout_ms=1500)]))
         )
         enlist = self.records.enlist()
-        self.handle(enlist, enlist)
+        self.handle(enlist)
 
-        self.assertEqual(
-            self.store.restarted,
-            [("Example.com", "task:dns", datetime(2026, 8, 19, 9, 30, 6, 500_000, UTC).timestamp())],
-        )
+        Scheduler(self.flows, self.store, self.outputs, clock=lambda: "2026-08-19T09:31:00Z").handle(enlist)
+
+        self.assertEqual(self.doc["settled"]["task:dns"]["deadline"], "2026-08-19T09:31:01.500Z")
+        self.assertEqual(self.outputs.dispatched_nodes(), ["task:dns"] * 2)
 
     def test_replayed_record_resends_its_finish(self) -> None:
         verdict = self.records.result("lex", {"lex_score": 0.99})
@@ -352,6 +351,40 @@ class ReplayTests(SchedulerTestCase):
         self.handle(enlist)
 
         self.assertEqual(len(self.outputs.dispatches), dispatched)
+
+
+class TimeoutResultTests(SchedulerTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.flows.deploy(
+            Flow.from_artifact(artifact("timed", [task("dns", wait=["dn"], produces=["a"], timeout_ms=1500)]))
+        )
+        self.enlist = self.records.enlist()
+        self.handle(self.enlist)
+
+    def timeout(self, deadline: str) -> KafkaRecord:
+        return self.records.result("dns", outcome="error", deadline=deadline)
+
+    def at(self, now: str) -> Scheduler:
+        return Scheduler(self.flows, self.store, self.outputs, clock=lambda: now)
+
+    def test_a_result_queued_before_its_timeout_counts_even_when_consumed_late(self) -> None:
+        late = self.at("2026-08-19T09:40:00Z")
+
+        late.handle(self.records.result("dns", {"a": 1}))
+        late.handle(self.timeout("2026-08-19T09:30:06.500Z"))
+
+        self.assertEqual(self.doc["settled"]["task:dns"]["status"], "done")
+        self.assertEqual(self.doc["a"], 1)
+
+    def test_a_timeout_for_an_earlier_dispatch_is_ignored(self) -> None:
+        self.at("2026-08-19T09:31:00Z").handle(self.enlist)
+
+        self.handle(self.timeout("2026-08-19T09:30:06.500Z"))
+        self.assertEqual(self.doc["settled"]["task:dns"]["status"], "running")
+
+        self.handle(self.timeout("2026-08-19T09:31:01.500Z"))
+        self.assertEqual(self.doc["settled"]["task:dns"]["status"], "failed")
 
 
 if __name__ == "__main__":

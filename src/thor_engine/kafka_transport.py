@@ -838,6 +838,8 @@ def _validate_message_data(message_type: str, data: Mapping[str, Any]) -> None:
             raise KafkaContractError("data.attempts must be a positive integer")
         if "retry_log" in data and not isinstance(data["retry_log"], list):
             raise KafkaContractError("data.retry_log must be an array")
+        if "deadline" in data:
+            _validate_utc_timestamp(data["deadline"], "data.deadline")
     elif message_type == "domain.finish":
         required = {
             "state",

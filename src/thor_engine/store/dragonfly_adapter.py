@@ -96,10 +96,6 @@ class DragonflyFactStoreAdapter(FactStoreAdapter):
         members = self._claim_expired(keys=[DEADLINE_ZSET], args=[now, now + lease, limit])
         return [(dn, node_id) for dn, node_id in map(json.loads, members)]
 
-    def restart_deadline(self, dn: str, node_id: str, deadline: float) -> None:
-        """Move a running node's deadline; does nothing once the node has settled."""
-        self._client.zadd(DEADLINE_ZSET, {json.dumps([self.normalize_dn(dn), node_id]): deadline}, xx=True)
-
     def forget_deadline(self, dn: str, node_id: str) -> None:
         self._client.zrem(DEADLINE_ZSET, json.dumps([self.normalize_dn(dn), node_id]))
 
@@ -141,8 +137,8 @@ class DragonflyFactStoreAdapter(FactStoreAdapter):
                         score = settled_at if settled_at is not None else time.time()
                         pipe.zadd(SETTLED_ZSET, {dn: score})
                     new_deadlines = _deadlines(dn, doc)
-                    if added := {member: at for member, at in new_deadlines.items() if member not in deadlines}:
-                        pipe.zadd(DEADLINE_ZSET, added)
+                    if armed := {member: at for member, at in new_deadlines.items() if deadlines.get(member) != at}:
+                        pipe.zadd(DEADLINE_ZSET, armed)
                     if removed := deadlines.keys() - new_deadlines.keys():
                         pipe.zrem(DEADLINE_ZSET, *removed)
                     pipe.execute()

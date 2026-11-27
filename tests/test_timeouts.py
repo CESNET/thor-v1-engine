@@ -44,7 +44,8 @@ class TimeoutTests(unittest.TestCase):
         # Dispatched in 2026-08, so the deadline is long gone.
         self.scheduler = Scheduler(self.flows, self.store, RecordingOutputs(), clock=lambda: "2026-08-19T09:30:00Z")
         self.records = Records()
-        self.scheduler.handle(self.records.enlist())
+        self.enlist = self.records.enlist()
+        self.scheduler.handle(self.enlist)
 
     def sweep(self, sweeper: TimeoutSweeper | None = None) -> list[Envelope]:
         outputs = TimeoutOutputs()
@@ -54,6 +55,7 @@ class TimeoutTests(unittest.TestCase):
     def test_dispatch_without_a_result_is_failed_after_its_timeout(self) -> None:
         [result] = self.sweep()
         self.assertEqual(result.data["error"]["code"], "timeout")
+        self.assertEqual(result.data["deadline"], "2026-08-19T09:30:05.000Z")
 
         self.scheduler.handle(KafkaRecord(envelope=result, topic="thor.result.dns", partition=0, offset=0))
 
@@ -71,14 +73,28 @@ class TimeoutTests(unittest.TestCase):
 
     def test_a_result_in_time_cancels_the_timeout(self) -> None:
         self.scheduler.handle(self.records.result("dns", {"a_records": []}))
-        self.store.restart_deadline("example.com", "task:dns", 0)
 
         self.assertEqual(self.sweep(), [])
 
-    def test_a_restarted_deadline_is_not_due_yet(self) -> None:
-        self.store.restart_deadline("example.com", "task:dns", time.time() + 60)
+    def test_a_replayed_dispatch_is_not_due_until_its_new_deadline(self) -> None:
+        Scheduler(self.flows, self.store, RecordingOutputs()).handle(self.enlist)
 
-        self.assertEqual(self.sweep(), [])
+        self.assertEqual(self.store.claim_expired_deadlines(time.time(), 60), [])
+
+    def test_a_timeout_claimed_before_a_replay_is_ignored(self) -> None:
+        [stale] = self.sweep()
+        Scheduler(self.flows, self.store, RecordingOutputs()).handle(self.enlist)
+
+        self.scheduler.handle(KafkaRecord(envelope=stale, topic="thor.result.dns", partition=0, offset=0))
+
+        self.assertEqual(self.store.get_document("example.com")["settled"]["task:dns"]["status"], "running")
+
+    def test_a_deadline_moved_after_the_claim_is_not_timed_out(self) -> None:
+        Scheduler(self.flows, self.store, RecordingOutputs()).handle(self.enlist)
+        store = Mock(wraps=self.store)
+        store.claim_expired_deadlines.return_value = [("example.com", "task:dns")]
+
+        self.assertEqual(self.sweep(TimeoutSweeper(self.flows, store)), [])
 
     def test_a_full_claim_sweeps_again_without_waiting(self) -> None:
         store = Mock(wraps=self.store)

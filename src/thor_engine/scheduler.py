@@ -49,8 +49,6 @@ class DomainStore(Protocol):
 
     def store_key(self, dn: str) -> str: ...
 
-    def restart_deadline(self, dn: str, node_id: str, deadline: float) -> None: ...
-
 
 class Outputs(Protocol):
     def publish_dispatch(self, envelope: Envelope) -> None: ...
@@ -136,9 +134,6 @@ class Scheduler:
         for node_id in step.dispatches:
             node = step.flow.nodes[node_id]
             self._outputs.publish_dispatch(self._dispatch(step, doc, node))
-            if step.replayed and node.timeout_ms is not None:
-                # The first send may never have left; the timeout counts from this one.
-                self._store.restart_deadline(envelope.domain, node_id, _deadline(step.now, node.timeout_ms).timestamp())
         if step.finished:
             self._outputs.publish_finish(self._finish(step, doc))
         elif step.enlisted:
@@ -196,7 +191,6 @@ class _Step:
         self.finished = False
         self.enlisted = False
         self.late = False
-        self.replayed = False
         self._settled: dict[str, dict[str, Any]] = doc.setdefault("settled", {})
         self._engine: dict[str, Any] = doc.setdefault("engine", {"consumed": {}})
         self._partition = f"{record.topic}:{record.partition}"
@@ -219,8 +213,7 @@ class _Step:
     def run(self) -> bool:
         """Apply the record; False means the document is left unchanged."""
         if self._engine["consumed"].get(self._partition, -1) >= self.record.offset:
-            self._replay()
-            return False
+            return self._replay()
         if self.record.envelope.type == "domain.enlist":
             if not self._start():
                 return False
@@ -231,10 +224,10 @@ class _Step:
         self._engine["consumed"][self._partition] = self.record.offset
         return True
 
-    def _replay(self) -> None:
+    def _replay(self) -> bool:
+        """Re-send the record's outputs; True if that moved a deadline."""
         key = self.record.idempotency_key
         log.info("replayed %s for %s, re-sending its outputs", key, self.doc["dn"])
-        self.replayed = True
         if self.doc["state"] == "running":
             self.dispatches = [
                 node_id
@@ -242,6 +235,12 @@ class _Step:
                 if entry["status"] == RUNNING and entry.get("by") == key
             ]
         self.finished = self._engine.get("finished_by") == key
+        # The first send may never have left, so the timeout counts from this one. A timeout
+        # already sent for the old deadline no longer matches and is ignored.
+        rearmed = [node_id for node_id in self.dispatches if self.flow.nodes[node_id].timeout_ms is not None]
+        for node_id in rearmed:
+            self._arm(self._settled[node_id], self.flow.nodes[node_id])
+        return bool(rearmed)
 
     def _start(self) -> bool:
         envelope = self.record.envelope
@@ -285,6 +284,10 @@ class _Step:
                 envelope.domain,
                 entry.get("status", "not dispatched"),
             )
+            return False
+
+        if "deadline" in data and data["deadline"] != entry.get("deadline"):
+            log.info("dropping the timeout of %s for %s: its dispatch was re-sent since", node.id, envelope.domain)
             return False
 
         written = self._write_facts(node, data["facts"])
@@ -348,12 +351,16 @@ class _Step:
             self._settle(node, "failed", reason=f"dispatch of {size} bytes exceeds the limit")
             return self._after_settlement(node, ())
         entry = {"status": RUNNING, "at": self.now, "by": self.record.idempotency_key}
-        if node.timeout_ms is not None:
-            deadline = _deadline(self.now, node.timeout_ms)
-            entry["deadline"] = deadline.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        self._arm(entry, node)
         self._settled[node.id] = entry
         self.dispatches.append(node.id)
         return []
+
+    def _arm(self, entry: dict[str, Any], node: Node) -> None:
+        """Give a running entry the deadline of its service's timeout, counted from now."""
+        if node.timeout_ms is not None:
+            deadline = _deadline(self.now, node.timeout_ms)
+            entry["deadline"] = deadline.isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
     def _decide(self, gate: Node) -> list[Node]:
         assert gate.condition is not None and gate.on_pass is not None, "validated when the flow was loaded"
