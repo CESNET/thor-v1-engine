@@ -36,7 +36,12 @@ class EvalTests(unittest.TestCase):
         self.assertFails(check("lex_score", gt=0.9, lt=0.92))
         self.assertHolds(check("label", eq="malicious"))
         self.assertHolds(check("label", ne="benign"))
-        self.assertFails(check("label", gt=1))
+
+    def test_ordering_a_value_that_is_not_a_number_fails_with_a_warning(self) -> None:
+        with self.assertLogs("thor_engine.conditions", "WARNING") as logs:
+            self.assertFails(check("label", gt=1))
+
+        self.assertIn("label is 'malicious', not a number", logs.output[0])
 
     def test_every_operator_but_exists_is_false_for_a_missing_fact(self) -> None:
         self.assertFails(check("missing", ne="anything"))
@@ -99,6 +104,8 @@ class ValidateTests(unittest.TestCase):
             {"op": "xor", "operands": []},
             {"op": "eval", "key": "a", "like": "b"},
             {"op": "eval", "key": "a", "exists": "yes"},
+            {"op": "eval", "key": "a", "gte": "0.9"},
+            {"op": "eval", "key": "a", "lt": True},
             {"op": "all", "operands": [{"op": "eval"}]},
             None,
         ):

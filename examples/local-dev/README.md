@@ -60,6 +60,18 @@ partition count. `thor-engine --help` lists the settings; each one can also
 be given as a `THOR_*` environment variable. Pass `--metrics-host 127.0.0.1`
 to serve Prometheus metrics on port 9100.
 
+A task whose artifact sets `timeout_ms` fails when its result does not arrive
+in time. The engine sends the timeout as an error result to the service's
+`thor.result.*` topic, so it needs write access there too. Artifacts without
+`timeout_ms` never time out.
+
+With `--dead-letter-topic`, a record the engine can never apply (a bug, a
+malformed domain document) goes there with its error instead of stopping the
+engine, and its domain waits until the record is replayed. More than 10 such
+records a minute still stop the engine, as that points to a bug that hits
+every record. Alert on `thor_kafka_events_total{direction="dead_lettered"}`
+to catch the rest.
+
 ## Tests
 
 ```sh

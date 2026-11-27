@@ -10,6 +10,7 @@ from thor_engine.kafka_transport import (
     KafkaContractError,
     KafkaTransport,
     KafkaTransportConfig,
+    PoisonRecordError,
 )
 
 
@@ -51,6 +52,7 @@ def dispatch_envelope() -> Envelope:
         occurred_at="2026-08-19T09:30:02Z",
         data={
             "node_id": "task:next",
+            "index_path": [],
             "service": "lex",
             "flow_version": "flow-1",
             "args": {},
@@ -91,6 +93,20 @@ class EnvelopeTests(unittest.TestCase):
             with self.subTest(case), self.assertRaises(KafkaContractError):
                 Envelope.from_json_bytes(payload)
 
+    def test_rejects_a_malformed_index_path(self) -> None:
+        for envelope, index_path in (
+            (dispatch_envelope(), None),
+            (result_envelope(), [-1]),
+            (result_envelope(), [True]),
+        ):
+            payload = envelope.as_dict()
+            payload["data"] = {**payload["data"], "index_path": index_path}
+            with (
+                self.subTest(type=envelope.type, index_path=index_path),
+                self.assertRaisesRegex(KafkaContractError, "index_path"),
+            ):
+                Envelope.from_json_bytes(json.dumps(payload).encode())
+
     def test_rejects_non_utc_event_timestamp(self) -> None:
         payload = {
             **enlist_envelope().as_dict(),
@@ -98,6 +114,13 @@ class EnvelopeTests(unittest.TestCase):
         }
 
         with self.assertRaisesRegex(KafkaContractError, "UTC timestamp"):
+            Envelope.from_json_bytes(json.dumps(payload).encode("utf-8"))
+
+    def test_rejects_a_timeout_deadline_that_is_not_a_utc_timestamp(self) -> None:
+        payload = result_envelope().as_dict()
+        payload["data"] = {**payload["data"], "deadline": "in five seconds"}
+
+        with self.assertRaisesRegex(KafkaContractError, "data.deadline"):
             Envelope.from_json_bytes(json.dumps(payload).encode("utf-8"))
 
 
@@ -317,14 +340,25 @@ class KafkaTransportTests(TransportTestCase):
         self.consumer.commit.assert_not_called()
 
 
+class TimeoutPublishingTests(TransportTestCase):
+    def test_timeout_result_goes_to_the_service_result_topic(self) -> None:
+        self.transport.publish_timeout(result_envelope())
+
+        self.assertEqual(self.producer.produce.call_args.kwargs["topic"], "thor.result.lex")
+
+
 class BatchProcessingTests(TransportTestCase):
+    def queue(self, *messages: object) -> None:
+        self.consumer.poll.return_value, *rest = messages
+        self.consumer.consume.return_value = rest
+
     def test_batch_is_flushed_and_committed_once_at_the_highest_offsets(self) -> None:
         self.transport.start()
-        self.consumer.consume.return_value = [
+        self.queue(
             self.message(result_envelope(), partition=0, offset=7),
             self.message(result_envelope(), partition=1, offset=3),
             self.message(result_envelope(), partition=0, offset=8),
-        ]
+        )
         handled: list[str] = []
 
         consumed = self.transport.process_batch(lambda record: handled.append(record.idempotency_key))
@@ -336,14 +370,22 @@ class BatchProcessingTests(TransportTestCase):
             sorted(self.committed_offsets()),
             [("thor.result.lex", 0, 9), ("thor.result.lex", 1, 4)],
         )
-        self.consumer.consume.assert_called_once_with(num_messages=500, timeout=1.0)
+        self.consumer.poll.assert_called_once_with(1.0)
+        self.consumer.consume.assert_called_once_with(num_messages=499, timeout=0)
+
+    def test_idle_poll_does_not_wait_for_a_full_batch(self) -> None:
+        self.transport.start()
+        self.consumer.poll.return_value = None
+
+        self.assertEqual(self.transport.process_batch(Mock()), 0)
+        self.consumer.consume.assert_not_called()
 
     def test_failure_inside_a_batch_commits_nothing(self) -> None:
         self.transport.start()
-        self.consumer.consume.return_value = [
+        self.queue(
             self.message(result_envelope(), offset=1),
             self.message(result_envelope(), offset=2),
-        ]
+        )
         calls: list[int] = []
 
         def handler(record: object) -> None:
@@ -370,10 +412,10 @@ class BatchProcessingTests(TransportTestCase):
                 dead_letter_topic="thor.dlq",
             )
         )
-        self.consumer.consume.return_value = [
+        self.queue(
             self.message(result_envelope(), key=b"forged.com", offset=5),
             self.message(result_envelope(), offset=6),
-        ]
+        )
         handler = Mock()
 
         self.assertEqual(transport.process_batch(handler), 2)
@@ -381,6 +423,29 @@ class BatchProcessingTests(TransportTestCase):
         handler.assert_called_once()
         self.assertEqual(self.producer.produce.call_args.kwargs["topic"], "thor.dlq")
         self.assertEqual(self.committed_offsets(), [("thor.result.lex", 1, 7)])
+
+    def test_poison_records_are_dead_lettered_alongside_valid_ones(self) -> None:
+        transport = self.transport_with_dead_letters()
+        self.queue(self.message(result_envelope(), offset=5), self.message(result_envelope(), offset=6))
+        handler = Mock(side_effect=[PoisonRecordError("ValueError: bug"), None])
+
+        with self.assertLogs("thor_engine.kafka_transport", "ERROR"):
+            self.assertEqual(transport.process_batch(handler), 2)
+
+        self.assertEqual(handler.call_count, 2)
+        call = self.producer.produce.call_args.kwargs
+        self.assertEqual((call["topic"], call["headers"]), ("thor.dlq", [("thor_dlq", b"handler_error")]))
+        self.assertEqual(json.loads(call["value"])["error"], "ValueError: bug")
+        self.assertEqual(self.committed_offsets(), [("thor.result.lex", 1, 7)])
+
+    def test_poison_record_stops_the_batch_without_a_dead_letter_topic(self) -> None:
+        self.transport.start()
+        self.queue(self.message(result_envelope()))
+
+        with self.assertRaises(PoisonRecordError):
+            self.transport.process_batch(Mock(side_effect=PoisonRecordError("ValueError: bug")))
+
+        self.consumer.commit.assert_not_called()
 
 
 if __name__ == "__main__":

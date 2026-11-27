@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import copy
 import unittest
+from unittest.mock import patch
 
 from engine_support import MemoryStore, RecordingOutputs, Records, artifact, gate, staged_flow, task
 
 from thor_engine.flow import Flow, FlowRegistry
-from thor_engine.kafka_transport import KafkaRecord
+from thor_engine.kafka_transport import KafkaRecord, PoisonRecordError
 from thor_engine.scheduler import Scheduler, UnknownFlowVersion
 
 NOW = "2026-08-19T09:30:05Z"
@@ -43,6 +45,7 @@ class EnlistTests(SchedulerTestCase):
             dict(dispatch.data),
             {
                 "node_id": "task:dns",
+                "index_path": [],
                 "service": "dns",
                 "flow_version": "v1",
                 "args": {"timeout": 9},
@@ -51,6 +54,27 @@ class EnlistTests(SchedulerTestCase):
         )
         self.assertEqual(self.doc["settled"]["task:dns"]["status"], "running")
         self.assertEqual(self.outputs.tracked, [("Example.com", "v1")])
+
+    def test_domain_args_are_checked_against_the_declared_args(self) -> None:
+        dns = task("dns", wait=["dn"], produces=["a"], args={"timeout": 5})
+        self.flows.deploy(
+            Flow.from_artifact(artifact("typed", [{**dns, "accepted_args": {"timeout": "number", "mx": "boolean"}}]))
+        )
+
+        with self.assertLogs("thor_engine.scheduler", "WARNING") as logs:
+            self.handle(self.records.enlist(args={"timeout": "9", "mx": True, "unrelated": 1}))
+
+        self.assertEqual(self.outputs.dispatches[0].data["args"], {"timeout": 5, "mx": True})
+        self.assertIn("task:dns ignored: timeout", logs.output[0])
+
+    def test_dispatch_records_the_deadline_of_its_timeout(self) -> None:
+        self.flows.deploy(
+            Flow.from_artifact(artifact("timed", [task("dns", wait=["dn"], produces=["a"], timeout_ms=1500)]))
+        )
+
+        self.handle(self.records.enlist())
+
+        self.assertEqual(self.doc["settled"]["task:dns"]["deadline"], "2026-08-19T09:30:06.500Z")
 
     def test_repeated_enlist_is_ignored(self) -> None:
         self.handle(self.records.enlist(), self.records.enlist())
@@ -118,6 +142,7 @@ class ResultTests(SchedulerTestCase):
         )
 
         self.assertEqual(self.doc["settled"]["task:dns"]["status"], "failed")
+        self.assertEqual(self.doc["settled"]["task:dns"]["reason"], "boom")
         self.assertEqual(self.doc["settled"]["task:report"]["status"], "skipped")
         self.assertEqual(self.doc["state"], "exhausted")
         self.assertIsNone(self.doc["verdict"])
@@ -178,6 +203,17 @@ class ResultTests(SchedulerTestCase):
         self.assertNotIn("dns", self.doc)
         self.assertEqual(self.doc["settled"]["task:dns"]["status"], "running")
 
+    def test_result_must_match_the_dispatched_instance(self) -> None:
+        self.handle(self.records.enlist())
+
+        for identity in ({"index_path": [0]}, {"flow_version": "v2"}):
+            with self.subTest(**identity):
+                self.handle(self.records.result("dns", {"a_records": [1]}, **identity))
+                self.assertNotIn("dns", self.doc)
+
+        self.handle(self.records.result("dns", {"a_records": [1]}, index_path=[], flow_version="v1"))
+        self.assertEqual(self.doc["dns"], {"a_records": [1]})
+
     def test_result_for_an_unknown_domain_is_dropped(self) -> None:
         self.handle(self.records.result("dns", {"a_records": []}))
 
@@ -194,12 +230,83 @@ class ResultTests(SchedulerTestCase):
 
         self.assertEqual(self.store.document("example.com"), document)
 
+    def test_a_record_the_step_cannot_apply_is_poison_and_writes_nothing(self) -> None:
+        self.handle(self.records.enlist())
+        del self.doc["state"]
+        document = copy.deepcopy(self.doc)
+
+        with self.assertRaises(PoisonRecordError) as raised:
+            self.handle(self.records.result("dns", {"a_records": []}))
+
+        self.assertIsInstance(raised.exception.__cause__, KeyError)
+        self.assertEqual(self.doc, document)
+
+    def test_a_failure_after_the_write_is_not_poison(self) -> None:
+        with (
+            patch.object(self.outputs, "publish_dispatch", side_effect=ValueError("bug")),
+            self.assertRaisesRegex(ValueError, "bug"),
+        ):
+            self.handle(self.records.enlist())
+
+        self.assertEqual(self.doc["settled"]["task:dns"]["status"], "running")
+
+    def test_finished_domain_keeps_working_after_its_flow_is_retired(self) -> None:
+        self.handle(
+            self.records.enlist(),
+            self.records.result("dns", {"a_records": []}),
+            self.records.result("lex", {"lex_score": 0.95}),
+        )
+        other = Scheduler(FlowRegistry.of([Flow.from_artifact(staged_flow("v2"))]), self.store, self.outputs)
+
+        other.handle(self.records.result("report", {"summary": "late"}))
+        other.handle(self.records.enlist())
+
+        self.assertEqual(self.doc["state"], "halted")
+        self.assertEqual(len(self.outputs.late), 1)
+        self.assertEqual(len(self.outputs.finishes), 1)
+
     def test_domains_finish_on_the_version_they_were_enlisted_with(self) -> None:
         self.handle(self.records.enlist())
         self.flows.deploy(Flow.from_artifact(staged_flow("v2")))
         self.handle(self.records.result("dns", {"a_records": []}), self.records.result("lex", {"lex_score": 0.1}))
 
         self.assertEqual(self.outputs.dispatches[-1].data["flow_version"], "v1")
+
+
+def consecutive_gates_flow(version: str = "v1") -> dict:
+    """Two gates in a row, the second one waits for the first to pass."""
+    return artifact(
+        version,
+        [
+            task("lex", wait=["dn"], produces=["lex_score"]),
+            gate("malicious", after=["task:lex"], condition={"op": "eval", "key": "lex_score", "gte": 0.9}),
+            gate(
+                "benign",
+                after=[],
+                wait=["gate-pass:malicious"],
+                condition={"op": "eval", "key": "lex_score", "lt": 0.1},
+                case="benign",
+            ),
+            task("expensive", wait=["dn", "gate-pass:benign"], produces=["deep_score"]),
+        ],
+    )
+
+
+class ConsecutiveGateTests(SchedulerTestCase):
+    flow_artifact = staticmethod(consecutive_gates_flow)
+
+    def test_second_gate_waits_for_the_first_to_pass(self) -> None:
+        self.handle(self.records.enlist())
+
+        self.assertEqual(self.outputs.dispatched_nodes(), ["task:lex"])
+        self.assertNotIn("gate:benign", self.doc["settled"])
+        self.assertEqual(self.doc["state"], "running")
+
+    def test_gates_decide_in_order_once_the_score_arrives(self) -> None:
+        self.handle(self.records.enlist(), self.records.result("lex", {"lex_score": 0.5}))
+
+        self.assertTrue(self.doc["gate-pass:benign"])
+        self.assertEqual(self.outputs.dispatched_nodes(), ["task:lex", "task:expensive"])
 
 
 class ReplayTests(SchedulerTestCase):
@@ -213,6 +320,18 @@ class ReplayTests(SchedulerTestCase):
         self.assertEqual(self.store.writes, writes)
         self.assertEqual(self.outputs.dispatched_nodes(), ["task:dns", "task:lex"] * 2)
         self.assertEqual(self.outputs.tracked, [("Example.com", "v1")])
+
+    def test_replayed_dispatch_restarts_its_timeout(self) -> None:
+        self.flows.deploy(
+            Flow.from_artifact(artifact("timed", [task("dns", wait=["dn"], produces=["a"], timeout_ms=1500)]))
+        )
+        enlist = self.records.enlist()
+        self.handle(enlist)
+
+        Scheduler(self.flows, self.store, self.outputs, clock=lambda: "2026-08-19T09:31:00Z").handle(enlist)
+
+        self.assertEqual(self.doc["settled"]["task:dns"]["deadline"], "2026-08-19T09:31:01.500Z")
+        self.assertEqual(self.outputs.dispatched_nodes(), ["task:dns"] * 2)
 
     def test_replayed_record_resends_its_finish(self) -> None:
         verdict = self.records.result("lex", {"lex_score": 0.99})
@@ -232,6 +351,40 @@ class ReplayTests(SchedulerTestCase):
         self.handle(enlist)
 
         self.assertEqual(len(self.outputs.dispatches), dispatched)
+
+
+class TimeoutResultTests(SchedulerTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.flows.deploy(
+            Flow.from_artifact(artifact("timed", [task("dns", wait=["dn"], produces=["a"], timeout_ms=1500)]))
+        )
+        self.enlist = self.records.enlist()
+        self.handle(self.enlist)
+
+    def timeout(self, deadline: str) -> KafkaRecord:
+        return self.records.result("dns", outcome="error", deadline=deadline)
+
+    def at(self, now: str) -> Scheduler:
+        return Scheduler(self.flows, self.store, self.outputs, clock=lambda: now)
+
+    def test_a_result_queued_before_its_timeout_counts_even_when_consumed_late(self) -> None:
+        late = self.at("2026-08-19T09:40:00Z")
+
+        late.handle(self.records.result("dns", {"a": 1}))
+        late.handle(self.timeout("2026-08-19T09:30:06.500Z"))
+
+        self.assertEqual(self.doc["settled"]["task:dns"]["status"], "done")
+        self.assertEqual(self.doc["a"], 1)
+
+    def test_a_timeout_for_an_earlier_dispatch_is_ignored(self) -> None:
+        self.at("2026-08-19T09:31:00Z").handle(self.enlist)
+
+        self.handle(self.timeout("2026-08-19T09:30:06.500Z"))
+        self.assertEqual(self.doc["settled"]["task:dns"]["status"], "running")
+
+        self.handle(self.timeout("2026-08-19T09:31:01.500Z"))
+        self.assertEqual(self.doc["settled"]["task:dns"]["status"], "failed")
 
 
 if __name__ == "__main__":

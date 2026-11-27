@@ -2,6 +2,7 @@ import json
 import logging
 import time
 from collections.abc import Callable
+from datetime import datetime
 from typing import Any, cast
 
 import redis
@@ -21,9 +22,31 @@ logger = logging.getLogger("thor_store.dragonfly_adapter")
 
 SETTLED_ZSET = "thor:settled_domains"
 
+# Running nodes by deadline, as JSON [dn, node_id] members scored by epoch seconds.
+DEADLINE_ZSET = "thor:deadlines"
+
+# Hands out expired deadlines and pushes them back by a lease, so a deadline is
+# timed out by one engine at a time and retried if that engine dies.
+_CLAIM_EXPIRED = """
+local due = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1], 'LIMIT', 0, tonumber(ARGV[3]))
+for _, member in ipairs(due) do redis.call('ZADD', KEYS[1], ARGV[2], member) end
+return due
+"""
+
 TERMINAL_STATES = frozenset({"halted", "exhausted"})
 
 TERMINAL_NODE_STATES = frozenset({"done", "failed", "skipped"})
+
+
+def _deadlines(dn: str, doc: dict) -> dict[str, float]:
+    """Deadline index entries of a document: its running nodes that have a deadline."""
+    if doc.get("state") in TERMINAL_STATES:
+        return {}
+    return {
+        json.dumps([dn, node_id]): datetime.fromisoformat(entry["deadline"]).timestamp()
+        for node_id, entry in doc.get("settled", {}).items()
+        if entry.get("status") == "running" and "deadline" in entry
+    }
 
 
 def _dumps(doc: dict) -> str:
@@ -57,12 +80,24 @@ class DragonflyFactStoreAdapter(FactStoreAdapter):
             self._client.ping()
         except redis.RedisError as exc:
             raise FactStoreError(f"Cannot connect to the fact store: {exc}") from exc
+        self._claim_expired = self._client.register_script(_CLAIM_EXPIRED)
 
     def close(self) -> None:
         self._client.close()
 
     def _domain_key(self, dn: str) -> str:
         return f"{DOMAIN_KEY_PREFIX}{dn}"
+
+    def get_document(self, dn: str) -> dict:
+        return self._read_document(self.normalize_dn(dn))
+
+    def claim_expired_deadlines(self, now: float, lease: float, limit: int = 100) -> list[tuple[str, str]]:
+        """(dn, node_id) of running nodes past their deadline, claimed for ``lease`` seconds."""
+        members = self._claim_expired(keys=[DEADLINE_ZSET], args=[now, now + lease, limit])
+        return [(dn, node_id) for dn, node_id in map(json.loads, members)]
+
+    def forget_deadline(self, dn: str, node_id: str) -> None:
+        self._client.zrem(DEADLINE_ZSET, json.dumps([self.normalize_dn(dn), node_id]))
 
     def _read_document(self, dn: str) -> dict:
         raw = self._client.get(self._domain_key(dn))
@@ -79,7 +114,8 @@ class DragonflyFactStoreAdapter(FactStoreAdapter):
         """Read-modify-write one document under WATCH.
 
         A document that becomes terminal in this update is indexed for
-        eviction in the same transaction, whichever API made it terminal.
+        eviction in the same transaction, whichever API made it terminal, and
+        the deadline index follows its running nodes the same way.
         An ``update_fn`` that returns ``False`` leaves the document unwritten.
         """
         key = self._domain_key(dn)
@@ -92,6 +128,7 @@ class DragonflyFactStoreAdapter(FactStoreAdapter):
                         raise DomainNotEnlistedError(f"Domain '{dn}' is not enlisted.")
                     doc = json.loads(raw)
                     was_terminal = doc.get("state") in TERMINAL_STATES
+                    deadlines = _deadlines(dn, doc)
                     if update_fn(doc) is False:
                         return doc
                     pipe.multi()
@@ -99,6 +136,11 @@ class DragonflyFactStoreAdapter(FactStoreAdapter):
                     if not was_terminal and doc.get("state") in TERMINAL_STATES:
                         score = settled_at if settled_at is not None else time.time()
                         pipe.zadd(SETTLED_ZSET, {dn: score})
+                    new_deadlines = _deadlines(dn, doc)
+                    if armed := {member: at for member, at in new_deadlines.items() if deadlines.get(member) != at}:
+                        pipe.zadd(DEADLINE_ZSET, armed)
+                    if removed := deadlines.keys() - new_deadlines.keys():
+                        pipe.zrem(DEADLINE_ZSET, *removed)
                     pipe.execute()
                     return doc
                 except WatchError:

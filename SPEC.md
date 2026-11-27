@@ -1037,6 +1037,13 @@ Produced by the service; consumed by the engine.
   result arriving after that is dropped and logged by the late-result
   reasoning above — the node is already settled and its facts
   permanently unavailable, propagating skips to dependents as usual.
+  The engine sends the timeout as an error result with code `timeout`
+  to the service's result topic, so it shares a partition with the
+  service's own result and whichever comes first there wins:
+  `timeout_ms` is the earliest a node can fail, not a cutoff for a
+  result already queued ahead of the timeout. The timeout carries
+  `data.deadline`, the deadline that expired, and is ignored when the
+  dispatch has been re-sent with a new deadline since.
 
 #### 4. Domain finish {#domain-finish}
 

@@ -15,11 +15,13 @@ import logging
 from collections import deque
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import suppress
+from datetime import datetime, timedelta
+from functools import cached_property
 from typing import Any, Protocol
 
 from thor_engine.conditions import MISSING, evaluate, has_fact, lookup
 from thor_engine.flow import Flow, FlowRegistry, Node
-from thor_engine.kafka_transport import Envelope, KafkaRecord, utc_timestamp
+from thor_engine.kafka_transport import Envelope, KafkaRecord, PoisonRecordError, utc_timestamp
 from thor_engine.store.exceptions import (
     DomainNotEnlistedError,
     FactOverwriteError,
@@ -94,15 +96,17 @@ class Scheduler:
         now = self._clock()
 
         def apply(doc: dict) -> bool:
-            flow = self._flows.get(doc["flow_version"])
-            if flow is None:
-                raise UnknownFlowVersion(
-                    f"{envelope.domain} is pinned to flow {doc['flow_version']}, which is not in the "
-                    "flow directory; restore the artifact to let the engine continue"
-                )
-            step = _Step(flow, doc, record, now, self._max_dispatch_bytes)
-            steps[:] = [step]
-            return step.run()
+            try:
+                step = _Step(self._flows, doc, record, now, self._max_dispatch_bytes)
+                steps[:] = [step]
+                return step.run()
+            except UnknownFlowVersion:
+                raise
+            except Exception as exc:
+                # The step does no I/O, so it would fail the same way every time. Nothing is
+                # written yet, which makes the record safe to park; a failure after the write
+                # is left to stop the engine, so a fixed one re-sends the outputs on replay.
+                raise PoisonRecordError(f"{type(exc).__name__}: {exc}") from exc
 
         try:
             doc = self._store.apply_document_update(envelope.domain, apply)
@@ -125,10 +129,11 @@ class Scheduler:
     def _emit(self, step: _Step, doc: dict) -> None:
         envelope = step.record.envelope
         if step.late:
-            self._outputs.record_late_result_drop(envelope, flow_version=step.flow.version)
+            self._outputs.record_late_result_drop(envelope, flow_version=doc["flow_version"])
             return
         for node_id in step.dispatches:
-            self._outputs.publish_dispatch(self._dispatch(step, doc, step.flow.nodes[node_id]))
+            node = step.flow.nodes[node_id]
+            self._outputs.publish_dispatch(self._dispatch(step, doc, node))
         if step.finished:
             self._outputs.publish_finish(self._finish(step, doc))
         elif step.enlisted:
@@ -143,6 +148,7 @@ class Scheduler:
             occurred_at=step.now,
             data={
                 "node_id": node.id,
+                "index_path": [],  # scatter is not supported yet, so every instance is a root one
                 "service": node.service,
                 "flow_version": step.flow.version,
                 **_payload(doc, node),
@@ -175,8 +181,8 @@ class _Step:
     touches nothing but ``doc`` and its own fields.
     """
 
-    def __init__(self, flow: Flow, doc: dict, record: KafkaRecord, now: str, max_dispatch_bytes: int) -> None:
-        self.flow = flow
+    def __init__(self, flows: FlowRegistry, doc: dict, record: KafkaRecord, now: str, max_dispatch_bytes: int) -> None:
+        self._flows = flows
         self.doc = doc
         self.record = record
         self.now = now
@@ -189,11 +195,25 @@ class _Step:
         self._engine: dict[str, Any] = doc.setdefault("engine", {"consumed": {}})
         self._partition = f"{record.topic}:{record.partition}"
 
+    @cached_property
+    def flow(self) -> Flow:
+        """The flow the domain is pinned to, looked up only when needed.
+
+        A finished domain never needs it, so late results, replays and repeated
+        enlists keep working after its artifact has been retired.
+        """
+        flow = self._flows.get(self.doc["flow_version"])
+        if flow is None:
+            raise UnknownFlowVersion(
+                f"{self.doc['dn']} is pinned to flow {self.doc['flow_version']}, which is not in the "
+                "flow directory; restore the artifact to let the engine continue"
+            )
+        return flow
+
     def run(self) -> bool:
         """Apply the record; False means the document is left unchanged."""
         if self._engine["consumed"].get(self._partition, -1) >= self.record.offset:
-            self._replay()
-            return False
+            return self._replay()
         if self.record.envelope.type == "domain.enlist":
             if not self._start():
                 return False
@@ -204,7 +224,8 @@ class _Step:
         self._engine["consumed"][self._partition] = self.record.offset
         return True
 
-    def _replay(self) -> None:
+    def _replay(self) -> bool:
+        """Re-send the record's outputs; True if that moved a deadline."""
         key = self.record.idempotency_key
         log.info("replayed %s for %s, re-sending its outputs", key, self.doc["dn"])
         if self.doc["state"] == "running":
@@ -214,6 +235,12 @@ class _Step:
                 if entry["status"] == RUNNING and entry.get("by") == key
             ]
         self.finished = self._engine.get("finished_by") == key
+        # The first send may never have left, so the timeout counts from this one. A timeout
+        # already sent for the old deadline no longer matches and is ignored.
+        rearmed = [node_id for node_id in self.dispatches if self.flow.nodes[node_id].timeout_ms is not None]
+        for node_id in rearmed:
+            self._arm(self._settled[node_id], self.flow.nodes[node_id])
+        return bool(rearmed)
 
     def _start(self) -> bool:
         envelope = self.record.envelope
@@ -237,6 +264,17 @@ class _Step:
         if envelope.correlation_id != self._engine.get("correlation_id"):
             log.warning("dropping %s for %s: it belongs to another run", _describe(envelope), envelope.domain)
             return False
+        # Services written before results echoed their dispatch may leave these out.
+        pinned = self.doc["flow_version"]
+        if data.get("flow_version", pinned) != pinned or data.get("index_path", []) != []:
+            log.warning(
+                "contract violation: %s for %s does not match its dispatch (flow_version %r, index_path %r), dropped",
+                _describe(envelope),
+                envelope.domain,
+                data.get("flow_version"),
+                data.get("index_path"),
+            )
+            return False
         node = self.flow.nodes.get(data["node_id"])
         entry = self._settled.get(data["node_id"], {})
         if node is None or node.service != data["service"] or entry.get("status") != RUNNING:
@@ -248,10 +286,16 @@ class _Step:
             )
             return False
 
+        if "deadline" in data and data["deadline"] != entry.get("deadline"):
+            log.info("dropping the timeout of %s for %s: its dispatch was re-sent since", node.id, envelope.domain)
+            return False
+
         written = self._write_facts(node, data["facts"])
         settlement = {"attempts": data["attempts"]}
         if "retry_log" in data:
             settlement["retry_log"] = data["retry_log"]
+        if data["error"] is not None:
+            settlement["reason"] = data["error"]["code"]
         self._settle(node, _OUTCOME_STATUS[data["outcome"]], **settlement)
         self._advance(self._after_settlement(node, written))
         return True
@@ -280,7 +324,7 @@ class _Step:
             if node.id in self._settled:
                 continue
             if node.kind == "gate":
-                if all(self._is_settled(dependency) for dependency in node.wait_for_settled):
+                if self._ready(node):
                     queue.extend(self._decide(node))
             elif self._unreachable(node):
                 self._settle(node, "skipped", reason="required fact can no longer arrive")
@@ -289,6 +333,10 @@ class _Step:
                 queue.extend(self._start_task(node))
 
     def _start_task(self, node: Node) -> list[Node]:
+        if mistyped := node.mistyped_args(self.doc["args"]):
+            log.warning(
+                "contract violation: domain args of the wrong type for %s ignored: %s", node.id, ", ".join(mistyped)
+            )
         size = len(json.dumps(_payload(self.doc, node), separators=(",", ":"), ensure_ascii=False).encode())
         if size > self._max_dispatch_bytes:
             # Spec: an oversized dispatch is dropped with a warning instead of
@@ -302,9 +350,17 @@ class _Step:
             )
             self._settle(node, "failed", reason=f"dispatch of {size} bytes exceeds the limit")
             return self._after_settlement(node, ())
-        self._settled[node.id] = {"status": RUNNING, "at": self.now, "by": self.record.idempotency_key}
+        entry = {"status": RUNNING, "at": self.now, "by": self.record.idempotency_key}
+        self._arm(entry, node)
+        self._settled[node.id] = entry
         self.dispatches.append(node.id)
         return []
+
+    def _arm(self, entry: dict[str, Any], node: Node) -> None:
+        """Give a running entry the deadline of its service's timeout, counted from now."""
+        if node.timeout_ms is not None:
+            deadline = _deadline(self.now, node.timeout_ms)
+            entry["deadline"] = deadline.isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
     def _decide(self, gate: Node) -> list[Node]:
         assert gate.condition is not None and gate.on_pass is not None, "validated when the flow was loaded"
@@ -356,12 +412,13 @@ class _Step:
         )
 
 
+def _deadline(now: str, timeout_ms: float) -> datetime:
+    return datetime.fromisoformat(now) + timedelta(milliseconds=timeout_ms)
+
+
 def _payload(doc: dict, node: Node) -> dict[str, Any]:
-    # The artifact carries resolved args only, so the service's declared args
-    # are approximated by the keys it has. Domain values win over flow values.
-    domain_args = doc["args"]
     return {
-        "args": {**node.args, **{name: value for name, value in domain_args.items() if name in node.args}},
+        "args": {**node.args, **node.overrides(doc["args"])},
         "facts": {key: lookup(doc, key) for key in node.wait_for_facts},
     }
 

@@ -95,7 +95,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--dead-letter-topic",
         default=env("THOR_KAFKA_DEAD_LETTER_TOPIC"),
-        help="topic for records that break the message contract; without it they stop the engine",
+        help="topic for records that break the message contract or fail for good; without it they stop the engine",
     )
     parser.add_argument("--store-url", default=env("THOR_STORE_URL", "redis://localhost:6379"))
     parser.add_argument(

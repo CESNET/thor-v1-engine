@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 import tempfile
 import unittest
@@ -93,6 +94,24 @@ class FlowTests(unittest.TestCase):
 
         with self.assertRaisesRegex(FlowError, "task:ghost"):
             Flow.from_artifact(broken)
+
+    def test_rejects_accepted_args_that_do_not_describe_the_args(self) -> None:
+        cases = {
+            "unknown argument types": {"timeout": "duration"},
+            "args missing from accepted_args": {},
+        }
+        for message, accepted in cases.items():
+            broken = copy.deepcopy(artifact())
+            broken["nodes"][0].update(args={"timeout": 5}, accepted_args=accepted)
+            with self.subTest(message), self.assertRaisesRegex(FlowError, message):
+                Flow.from_artifact(broken)
+
+    def test_rejects_a_timeout_that_is_not_a_positive_number(self) -> None:
+        for timeout in (0, -5, "30s", True, math.inf, math.nan, 1e15):
+            broken = copy.deepcopy(artifact())
+            broken["nodes"][0]["timeout_ms"] = timeout
+            with self.subTest(timeout=timeout), self.assertRaisesRegex(FlowError, "timeout_ms"):
+                Flow.from_artifact(broken)
 
     def test_rejects_malformed_nodes_and_conditions(self) -> None:
         missing_field = copy.deepcopy(artifact())

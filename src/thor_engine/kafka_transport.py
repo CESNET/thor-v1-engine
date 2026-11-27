@@ -13,7 +13,7 @@ import math
 import re
 import time
 from base64 import b64encode
-from collections import OrderedDict, deque
+from collections import Counter, OrderedDict, deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -39,6 +39,7 @@ _MESSAGE_TYPES = {
 }
 _SERVICE_NAME = re.compile(r"^[A-Za-z0-9._-]+$")
 _CORRELATION_HEADER = "correlation_id"
+log = logging.getLogger(__name__)
 _LOGGER = logging.getLogger("thor.audit")
 _MAX_TRACKED_DISPATCHES = 100_000
 _DISPATCH_TRACKING_TTL_SECONDS = 3_600.0
@@ -54,6 +55,14 @@ class KafkaContractError(ValueError):
 
 class KafkaDeliveryError(RuntimeError):
     """An output record failed to reach Kafka."""
+
+
+class PoisonRecordError(Exception):
+    """Raised by a handler for a record it will never be able to process.
+
+    With a dead-letter topic the record is parked there and the batch moves
+    on; without one the error stops the consumer like any other failure.
+    """
 
 
 @dataclass(frozen=True, slots=True)
@@ -280,6 +289,12 @@ class KafkaTransport:
             raise KafkaContractError(f"unknown service in dispatch: {service}")
         self._publish(f"{DISPATCH_TOPIC_PREFIX}{service}", envelope)
 
+    def publish_timeout(self, envelope: Envelope) -> None:
+        """Queue the engine's timeout result; it is consumed back like the service's own."""
+        if envelope.type != "service.result":
+            raise KafkaContractError("publish_timeout requires service.result")
+        self._publish(f"{RESULT_TOPIC_PREFIX}{envelope.data['service']}", envelope)
+
     def publish_finish(self, envelope: Envelope) -> None:
         if envelope.type != "domain.finish":
             raise KafkaContractError("publish_finish requires domain.finish")
@@ -345,11 +360,13 @@ class KafkaTransport:
         per record (see :attr:`KafkaRecord.idempotency_key`).
         """
         self._ensure_started()
-        messages = self._consumer.consume(
-            num_messages=self.config.max_batch_size,
-            timeout=self.config.poll_timeout_seconds,
-        )
-        return self._process_messages(messages, handler)
+        # Wait only for the first record and take the rest of the batch from
+        # what is already fetched; consume() alone would wait out the timeout.
+        first = self._consumer.poll(self.config.poll_timeout_seconds)
+        if first is None:
+            return 0
+        rest = self._consumer.consume(num_messages=self.config.max_batch_size - 1, timeout=0)
+        return self._process_messages([first, *rest], handler)
 
     def run(self, handler: Callable[[KafkaRecord], None], stop: Callable[[], bool]) -> None:
         """Consume batches until ``stop`` returns true. Exceptions intentionally escape."""
@@ -366,7 +383,7 @@ class KafkaTransport:
         if not messages:
             return 0
         handled: list[tuple[KafkaRecord, float]] = []
-        dead_lettered = 0
+        dead_lettered: Counter[str] = Counter()
         try:
             for message in messages:
                 if message.error() is not None:
@@ -374,11 +391,17 @@ class KafkaTransport:
                 try:
                     record = self._decode(message)
                 except KafkaContractError as exc:
-                    self._queue_dead_letter(message, exc)
-                    dead_lettered += 1
+                    self._queue_dead_letter(message, exc, b"validation_error")
+                    dead_lettered["invalid"] += 1
                     continue
                 started = time.monotonic()
-                handler(record)
+                try:
+                    handler(record)
+                except PoisonRecordError as exc:
+                    self._queue_dead_letter(message, exc, b"handler_error")
+                    log.error("dead-lettered %s: %s", record.idempotency_key, exc, exc_info=exc)
+                    dead_lettered["handler_error"] += 1
+                    continue
                 handled.append((record, time.monotonic() - started))
             self.flush()
             self._commit(messages)
@@ -388,12 +411,12 @@ class KafkaTransport:
             self._poisoned = True
             raise
 
-        if dead_lettered:
+        for reason, count in dead_lettered.items():
             self.metrics.inc(
                 "thor_kafka_events_total",
-                dead_lettered,
+                count,
                 direction="dead_lettered",
-                type="invalid",
+                type=reason,
                 topic=self.config.dead_letter_topic,
             )
         for record, elapsed in handled:
@@ -484,7 +507,7 @@ class KafkaTransport:
 
     def _publish(self, topic: str, envelope: Envelope) -> None:
         self._ensure_open()
-        allowed = set(self.output_topics)
+        allowed = {*self.output_topics, *self.input_topics} - {ENLIST_TOPIC}
         if topic not in allowed:
             raise KafkaContractError(f"topic {topic!r} is not a configured engine output")
         self._produce(
@@ -509,13 +532,12 @@ class KafkaTransport:
                     raise KafkaDeliveryError(f"Kafka producer queue remained full for {record['topic']}") from None
                 self._producer.poll(min(0.1, remaining))
 
-    def _queue_dead_letter(self, message: Message, error: KafkaContractError) -> None:
-        """Queue an invalid input for the DLQ; it is committed with its batch.
+    def _queue_dead_letter(self, message: Message, error: Exception, reason: bytes) -> None:
+        """Queue an input for the DLQ; it is committed with its batch.
 
-        Only validation failures are eligible.  Handler failures may have
-        already changed the engine store, so moving them to a DLQ here could
-        silently lose work unless the handler has its own atomic idempotency
-        transaction.
+        Validation failures are always eligible. Other handler failures may
+        have already changed the engine store, so only a handler that knows
+        its writes are atomic marks them with :class:`PoisonRecordError`.
         """
         topic = self.config.dead_letter_topic
         if topic is None:
@@ -537,7 +559,7 @@ class KafkaTransport:
             topic=topic,
             key=message.key(),
             value=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
-            headers=[("thor_dlq", b"validation_error")],
+            headers=[("thor_dlq", reason)],
             on_delivery=self._on_dead_letter_delivery,
         )
 
@@ -783,6 +805,7 @@ def _validate_message_data(message_type: str, data: Mapping[str, Any]) -> None:
         _require_object(data.get("args"), "data.args")
     elif message_type == "service.dispatch":
         _require_string(data.get("node_id"), "data.node_id")
+        _require_index_path(data.get("index_path"))
         _validate_service_name(data.get("service"))
         _require_string(data.get("flow_version"), "data.flow_version")
         _require_object(data.get("args"), "data.args")
@@ -790,6 +813,10 @@ def _validate_message_data(message_type: str, data: Mapping[str, Any]) -> None:
     elif message_type == "service.result":
         _require_string(data.get("node_id"), "data.node_id")
         _validate_service_name(data.get("service"))
+        if "index_path" in data:
+            _require_index_path(data["index_path"])
+        if "flow_version" in data:
+            _require_string(data["flow_version"], "data.flow_version")
         outcome = _require_string(data.get("outcome"), "data.outcome")
         if outcome not in {"success", "error", "skip"}:
             raise KafkaContractError("data.outcome must be success, error, or skip")
@@ -811,6 +838,8 @@ def _validate_message_data(message_type: str, data: Mapping[str, Any]) -> None:
             raise KafkaContractError("data.attempts must be a positive integer")
         if "retry_log" in data and not isinstance(data["retry_log"], list):
             raise KafkaContractError("data.retry_log must be an array")
+        if "deadline" in data:
+            _validate_utc_timestamp(data["deadline"], "data.deadline")
     elif message_type == "domain.finish":
         required = {
             "state",
@@ -846,6 +875,11 @@ def _validate_message_data(message_type: str, data: Mapping[str, Any]) -> None:
                 )
         elif verdict is None or gate is None:
             raise KafkaContractError("halted finish events require a verdict and verdict_gate")
+
+
+def _require_index_path(value: Any) -> None:
+    if not isinstance(value, list) or any(type(index) is not int or index < 0 for index in value):
+        raise KafkaContractError("data.index_path must be an array of non-negative integers")
 
 
 def _require_string(value: Any, field_name: str) -> str:
