@@ -7,6 +7,7 @@ from typing import Any
 
 from thor_kfc.models import Argument, Service, Syntax, Value
 
+MAX_TIMEOUT_MS = 365 * 24 * 3600 * 1000
 BASE_FACTS = {"dn", "origin", "args", "enlisted_at", "flow_version"}
 TYPES = {"string", "number", "boolean", "null", "collection"}
 
@@ -90,8 +91,10 @@ def read_catalog(nodes: tuple[Syntax, ...]) -> dict[str, Service]:
             elif kind == "timeout":
                 shape(child, 1, 1)
                 timeout = child.args[0].value
-                if kind in seen or not matches(timeout, "number") or timeout <= 0:
-                    raise child.source.fail("exactly one positive numeric timeout is required")
+                if kind in seen or not matches(timeout, "number") or not 0 < timeout <= MAX_TIMEOUT_MS:
+                    raise child.source.fail(
+                        f"exactly one positive numeric timeout of at most {MAX_TIMEOUT_MS} ms is required"
+                    )
             elif kind in ("arg", "const"):
                 shape(child, 1 if kind == "arg" else 2, 2)
                 entry = child.args[0]

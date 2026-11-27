@@ -148,6 +148,7 @@
         "timeout_ms": {
           "type": "number",
           "exclusiveMinimum": 0,
+          "maximum": 31536000000,
           "description": "Task only, required. Catalogue dispatch deadline in milliseconds, measured from dispatch. Independent of service arguments."
         },
         "accepted_args": {

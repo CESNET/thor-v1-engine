@@ -175,6 +175,19 @@ service classify { requires-facts .risk; provides-facts score; scope .; timeout 
             with self.subTest(flow=flow), self.assertRaisesRegex(CompileError, error):
                 self.compile(flow)
 
+    def test_timeout_limit(self) -> None:
+        maximum = 31_536_000_000
+        flow = 'step "fetch" { run source; }'
+        artifact = self.compile(flow, CATALOG.replace("timeout 100", f"timeout {maximum}"))
+        task = by_id(artifact)["task:source"]
+        self.assertEqual(task["timeout_ms"], maximum)
+        validator = Draft202012Validator(json.loads((ROOT / "flow.schema.json").read_text()))
+        validator.validate(artifact)
+        task["timeout_ms"] = maximum + 1
+        self.assertFalse(validator.is_valid(artifact))
+        with self.assertRaisesRegex(CompileError, "timeout"):
+            self.compile(flow, CATALOG.replace("timeout 100", f"timeout {maximum + 1}"))
+
     def test_invalid_catalogs(self) -> None:
         for catalog, error in [
             ("service x {}", "timeout"),

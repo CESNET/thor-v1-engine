@@ -776,7 +776,7 @@ The catalog is validated at compile time, before any flow references it:
   and its value matches the type the referencing operator expects (e.g.
   `gte` requires a number)
 - every service declares exactly one `timeout`, a positive number of
-  milliseconds
+  milliseconds up to and including 31,536,000,000 (365 days)
 
 The catalog also drives KFC validation: since both are static, the
 validator can run standalone (editor integration, CI lint) and complain
@@ -1148,7 +1148,7 @@ Emit a node with `kind: "task"` and:
   instances writing the same absolute output path.
 - `produces`: `...service.provides-facts`
 - `timeout_ms`: the service's required catalogue `timeout`, a positive
-  number of milliseconds measured from dispatch.
+  number of milliseconds measured from dispatch, capped at 365 days.
 - `accepted_args`: an object mapping every declared catalogue `arg` name
   to its type, including arguments without defaults. An unannotated
   argument has type `string`; `bool` is normalized to `boolean`.
@@ -1341,7 +1341,7 @@ The artifact contains:
   **`service`**       Task only. The service name this node dispatches.
 
   **`timeout_ms`**    Task only, required. Positive numeric dispatch
-                      deadline in milliseconds, copied from the service's
+                      deadline of at most 365 days in milliseconds, copied from the service's
                       catalogue `timeout`. This is engine metadata,
                       independent of any service argument named `timeout`.
 
