@@ -21,7 +21,7 @@ from typing import Any, Protocol
 
 from thor_engine.conditions import MISSING, evaluate, has_fact, lookup
 from thor_engine.flow import Flow, FlowRegistry, Node
-from thor_engine.kafka_transport import Envelope, KafkaRecord, utc_timestamp
+from thor_engine.kafka_transport import Envelope, KafkaRecord, PoisonRecordError, utc_timestamp
 from thor_engine.store.exceptions import (
     DomainNotEnlistedError,
     FactOverwriteError,
@@ -98,9 +98,17 @@ class Scheduler:
         now = self._clock()
 
         def apply(doc: dict) -> bool:
-            step = _Step(self._flows, doc, record, now, self._max_dispatch_bytes)
-            steps[:] = [step]
-            return step.run()
+            try:
+                step = _Step(self._flows, doc, record, now, self._max_dispatch_bytes)
+                steps[:] = [step]
+                return step.run()
+            except UnknownFlowVersion:
+                raise
+            except Exception as exc:
+                # The step does no I/O, so it would fail the same way every time. Nothing is
+                # written yet, which makes the record safe to park; a failure after the write
+                # is left to stop the engine, so a fixed one re-sends the outputs on replay.
+                raise PoisonRecordError(f"{type(exc).__name__}: {exc}") from exc
 
         try:
             doc = self._store.apply_document_update(envelope.domain, apply)

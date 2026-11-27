@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+import copy
 import unittest
 from datetime import UTC, datetime
+from unittest.mock import patch
 
 from engine_support import MemoryStore, RecordingOutputs, Records, artifact, gate, staged_flow, task
 
 from thor_engine.flow import Flow, FlowRegistry
-from thor_engine.kafka_transport import KafkaRecord
+from thor_engine.kafka_transport import KafkaRecord, PoisonRecordError
 from thor_engine.scheduler import Scheduler, UnknownFlowVersion
 
 NOW = "2026-08-19T09:30:05Z"
@@ -228,6 +230,26 @@ class ResultTests(SchedulerTestCase):
             other.handle(self.records.result("dns", {"a_records": []}))
 
         self.assertEqual(self.store.document("example.com"), document)
+
+    def test_a_record_the_step_cannot_apply_is_poison_and_writes_nothing(self) -> None:
+        self.handle(self.records.enlist())
+        del self.doc["state"]
+        document = copy.deepcopy(self.doc)
+
+        with self.assertRaises(PoisonRecordError) as raised:
+            self.handle(self.records.result("dns", {"a_records": []}))
+
+        self.assertIsInstance(raised.exception.__cause__, KeyError)
+        self.assertEqual(self.doc, document)
+
+    def test_a_failure_after_the_write_is_not_poison(self) -> None:
+        with (
+            patch.object(self.outputs, "publish_dispatch", side_effect=ValueError("bug")),
+            self.assertRaisesRegex(ValueError, "bug"),
+        ):
+            self.handle(self.records.enlist())
+
+        self.assertEqual(self.doc["settled"]["task:dns"]["status"], "running")
 
     def test_finished_domain_keeps_working_after_its_flow_is_retired(self) -> None:
         self.handle(

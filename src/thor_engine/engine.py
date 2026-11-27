@@ -14,7 +14,13 @@ from confluent_kafka import KafkaException
 from redis import RedisError
 
 from thor_engine.flow import FlowDirectory, FlowRegistry
-from thor_engine.kafka_transport import KafkaDeliveryError, KafkaTransport, KafkaTransportConfig
+from thor_engine.kafka_transport import (
+    KafkaDeliveryError,
+    KafkaRecord,
+    KafkaTransport,
+    KafkaTransportConfig,
+    PoisonRecordError,
+)
 from thor_engine.scheduler import DEFAULT_MAX_DISPATCH_BYTES, Scheduler
 from thor_engine.store import DragonflyFactStoreAdapter, StaleDomainEvictor
 from thor_engine.timeouts import TimeoutSweeper
@@ -25,6 +31,9 @@ log = logging.getLogger(__name__)
 # and stops the engine.
 TRANSIENT_ERRORS = (KafkaException, KafkaDeliveryError, RedisError)
 MAX_RETRY_DELAY = 30.0
+# More records failing for good than this in a minute point to a bug that hits
+# every record, and dead-lettering them all would only hide it.
+MAX_POISON_RECORDS_PER_MINUTE = 10
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,6 +52,38 @@ class EngineConfig:
     flows_refresh_seconds: float = 10.0
 
 
+class Quarantine:
+    """Stops the engine when too many records fail for good.
+
+    The scheduler marks a record it can never apply with
+    :class:`PoisonRecordError` and the transport dead-letters it. Past
+    ``limit`` distinct records a minute the engine stops instead; a replay of
+    the same record after a reconnect counts once.
+    """
+
+    def __init__(self, limit: int = MAX_POISON_RECORDS_PER_MINUTE, clock: Callable[[], float] = time.monotonic) -> None:
+        self._limit = limit
+        self._clock = clock
+        self._failures: dict[str, float] = {}
+
+    def guard(self, handle: Callable[[KafkaRecord], None]) -> Callable[[KafkaRecord], None]:
+        def guarded(record: KafkaRecord) -> None:
+            try:
+                handle(record)
+            except PoisonRecordError as exc:
+                if self._too_many(record.idempotency_key):
+                    raise RuntimeError(f"more than {self._limit} records failed within a minute") from exc
+                raise
+
+        return guarded
+
+    def _too_many(self, key: str) -> bool:
+        now = self._clock()
+        self._failures = {failed: at for failed, at in self._failures.items() if at > now - 60}
+        self._failures[key] = now
+        return len(self._failures) > self._limit
+
+
 class Engine:
     def __init__(
         self,
@@ -59,6 +100,7 @@ class Engine:
         self._evictor = evictor
         self._store = store
         self._sweeper = sweeper
+        self._quarantine = Quarantine()
         self._stop = threading.Event()
 
     @classmethod
@@ -106,8 +148,9 @@ class Engine:
                 transport, scheduler = self._connect()
                 try:
                     with transport:
+                        handle = self._quarantine.guard(scheduler.handle)
                         while not self._stop.is_set():
-                            transport.process_batch(scheduler.handle)
+                            transport.process_batch(handle)
                             if self._sweeper is not None:
                                 self._sweeper.sweep(transport)
                 except TRANSIENT_ERRORS as exc:

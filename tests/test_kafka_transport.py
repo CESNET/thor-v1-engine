@@ -10,6 +10,7 @@ from thor_engine.kafka_transport import (
     KafkaContractError,
     KafkaTransport,
     KafkaTransportConfig,
+    PoisonRecordError,
 )
 
 
@@ -415,6 +416,29 @@ class BatchProcessingTests(TransportTestCase):
         handler.assert_called_once()
         self.assertEqual(self.producer.produce.call_args.kwargs["topic"], "thor.dlq")
         self.assertEqual(self.committed_offsets(), [("thor.result.lex", 1, 7)])
+
+    def test_poison_records_are_dead_lettered_alongside_valid_ones(self) -> None:
+        transport = self.transport_with_dead_letters()
+        self.queue(self.message(result_envelope(), offset=5), self.message(result_envelope(), offset=6))
+        handler = Mock(side_effect=[PoisonRecordError("ValueError: bug"), None])
+
+        with self.assertLogs("thor_engine.kafka_transport", "ERROR"):
+            self.assertEqual(transport.process_batch(handler), 2)
+
+        self.assertEqual(handler.call_count, 2)
+        call = self.producer.produce.call_args.kwargs
+        self.assertEqual((call["topic"], call["headers"]), ("thor.dlq", [("thor_dlq", b"handler_error")]))
+        self.assertEqual(json.loads(call["value"])["error"], "ValueError: bug")
+        self.assertEqual(self.committed_offsets(), [("thor.result.lex", 1, 7)])
+
+    def test_poison_record_stops_the_batch_without_a_dead_letter_topic(self) -> None:
+        self.transport.start()
+        self.queue(self.message(result_envelope()))
+
+        with self.assertRaises(PoisonRecordError):
+            self.transport.process_batch(Mock(side_effect=PoisonRecordError("ValueError: bug")))
+
+        self.consumer.commit.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -13,7 +13,7 @@ import math
 import re
 import time
 from base64 import b64encode
-from collections import OrderedDict, deque
+from collections import Counter, OrderedDict, deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -39,6 +39,7 @@ _MESSAGE_TYPES = {
 }
 _SERVICE_NAME = re.compile(r"^[A-Za-z0-9._-]+$")
 _CORRELATION_HEADER = "correlation_id"
+log = logging.getLogger(__name__)
 _LOGGER = logging.getLogger("thor.audit")
 _MAX_TRACKED_DISPATCHES = 100_000
 _DISPATCH_TRACKING_TTL_SECONDS = 3_600.0
@@ -54,6 +55,14 @@ class KafkaContractError(ValueError):
 
 class KafkaDeliveryError(RuntimeError):
     """An output record failed to reach Kafka."""
+
+
+class PoisonRecordError(Exception):
+    """Raised by a handler for a record it will never be able to process.
+
+    With a dead-letter topic the record is parked there and the batch moves
+    on; without one the error stops the consumer like any other failure.
+    """
 
 
 @dataclass(frozen=True, slots=True)
@@ -374,7 +383,7 @@ class KafkaTransport:
         if not messages:
             return 0
         handled: list[tuple[KafkaRecord, float]] = []
-        dead_lettered = 0
+        dead_lettered: Counter[str] = Counter()
         try:
             for message in messages:
                 if message.error() is not None:
@@ -382,11 +391,17 @@ class KafkaTransport:
                 try:
                     record = self._decode(message)
                 except KafkaContractError as exc:
-                    self._queue_dead_letter(message, exc)
-                    dead_lettered += 1
+                    self._queue_dead_letter(message, exc, b"validation_error")
+                    dead_lettered["invalid"] += 1
                     continue
                 started = time.monotonic()
-                handler(record)
+                try:
+                    handler(record)
+                except PoisonRecordError as exc:
+                    self._queue_dead_letter(message, exc, b"handler_error")
+                    log.error("dead-lettered %s: %s", record.idempotency_key, exc, exc_info=exc)
+                    dead_lettered["handler_error"] += 1
+                    continue
                 handled.append((record, time.monotonic() - started))
             self.flush()
             self._commit(messages)
@@ -396,12 +411,12 @@ class KafkaTransport:
             self._poisoned = True
             raise
 
-        if dead_lettered:
+        for reason, count in dead_lettered.items():
             self.metrics.inc(
                 "thor_kafka_events_total",
-                dead_lettered,
+                count,
                 direction="dead_lettered",
-                type="invalid",
+                type=reason,
                 topic=self.config.dead_letter_topic,
             )
         for record, elapsed in handled:
@@ -517,13 +532,12 @@ class KafkaTransport:
                     raise KafkaDeliveryError(f"Kafka producer queue remained full for {record['topic']}") from None
                 self._producer.poll(min(0.1, remaining))
 
-    def _queue_dead_letter(self, message: Message, error: KafkaContractError) -> None:
-        """Queue an invalid input for the DLQ; it is committed with its batch.
+    def _queue_dead_letter(self, message: Message, error: Exception, reason: bytes) -> None:
+        """Queue an input for the DLQ; it is committed with its batch.
 
-        Only validation failures are eligible.  Handler failures may have
-        already changed the engine store, so moving them to a DLQ here could
-        silently lose work unless the handler has its own atomic idempotency
-        transaction.
+        Validation failures are always eligible. Other handler failures may
+        have already changed the engine store, so only a handler that knows
+        its writes are atomic marks them with :class:`PoisonRecordError`.
         """
         topic = self.config.dead_letter_topic
         if topic is None:
@@ -545,7 +559,7 @@ class KafkaTransport:
             topic=topic,
             key=message.key(),
             value=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
-            headers=[("thor_dlq", b"validation_error")],
+            headers=[("thor_dlq", reason)],
             on_delivery=self._on_dead_letter_delivery,
         )
 
