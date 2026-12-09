@@ -11,46 +11,16 @@
   <main>
     <header class="masthead">
       <div>
-        <div class="eyebrow"><span class="dot"></span> THOR / V1 ENGINE</div>
-        <h1>Flow studio</h1>
-        <p>Write a flow, compile it, then watch a synthetic domain take its real path through the engine.</p>
+        <h1>THOR V1 <span>Flow studio</span></h1>
       </div>
-      <div class="stack"><span>LIVE ENGINE</span><span>KAFKA + DRAGONFLY</span><span id="adapter">CONNECTING</span></div>
+      <span id="adapter" class="code">Connecting…</span>
     </header>
 
     <div class="studio">
-      <aside class="authoring" aria-label="Flow authoring">
-        <section class="panel source-panel" aria-labelledby="editor-heading">
-          <div class="section-head">
-            <h2 id="editor-heading"><span class="section-index">01</span> Flow source</h2>
-            <span class="code">KFC / KDL</span>
-          </div>
-          <form id="compile-form">
-            <label class="sr-only" for="source">KFC flow source</label>
-            <textarea id="source" placeholder="Loading flow…" spellcheck="false" autocapitalize="off" disabled></textarea>
-            <div class="editor-tools">
-              <button id="compile" type="submit" disabled>Compile flow</button>
-              <button id="restore" class="secondary" type="button" disabled>Restore example</button>
-            </div>
-          </form>
-          <p id="compile-status" class="hint" role="status">Connecting to the compiler…</p>
-        </section>
-
-        <details class="panel catalog-panel" open>
-          <summary class="section-head">
-            <h2><span class="section-index">02</span> Service catalog</h2>
-            <span id="catalog-count" class="code"></span>
-          </summary>
-          <ul id="catalog" class="catalog" aria-label="Registered mock services"></ul>
-          <p class="hint">The catalog declares required facts, outputs and argument types. Edit the flow to set argument values.</p>
-        </details>
-      </aside>
-
       <div class="execution">
         <section class="panel run-panel" aria-labelledby="run-heading">
           <div class="section-head">
-            <h2 id="run-heading"><span class="section-index">03</span> Run configuration</h2>
-            <span class="code">SYNTHETIC DOMAINS ONLY</span>
+            <h2 id="run-heading">Run inputs</h2>
           </div>
           <form id="run-form" class="controls">
             <label>Domain<input id="domain" value="demo.example" required maxlength="230" spellcheck="false"></label>
@@ -67,12 +37,12 @@
             <label id="score-control">Mock score<input id="score" type="number" min="0" max="1" step="0.01" value="0.95" required></label>
             <button type="submit" id="submit" disabled>Run live <span aria-hidden="true">→</span></button>
           </form>
-          <p id="input-hint" class="hint">Select a service to override. All other mocks return their default fixtures.</p>
+          <p id="input-hint" class="hint"></p>
         </section>
 
         <section class="panel graph-panel" aria-labelledby="graph-heading">
           <div class="section-head">
-            <h2 id="graph-heading"><span class="section-index">04</span> Compiled graph</h2>
+            <h2 id="graph-heading">Compiled graph</h2>
             <span id="flow-version" class="code"></span>
           </div>
           <div class="run-status">
@@ -88,17 +58,42 @@
             <li><span class="legend-dot warn"></span> Skipped / timeout</li>
             <li><span class="legend-dot halt"></span> Halted</li>
           </ul>
-          <p class="hint">Edges and argument values come from the compiled flow. Expand Kafka dispatches to see the arguments actually sent.</p>
           <details class="payload" id="artifact" hidden><summary>Inspect compiled artifact · JSON</summary><pre></pre></details>
         </section>
 
-        <section class="panel timeline-panel" aria-labelledby="timeline-heading">
-          <div class="section-head"><h2 id="timeline-heading"><span class="section-index">05</span> Run timeline</h2><span class="code">ACTUAL KAFKA RECORDS</span></div>
-          <ol id="timeline" class="timeline" aria-label="Kafka events"></ol>
-          <p id="empty" class="hint">Run a scenario to see its messages here. Expand any message for its JSON.</p>
-          <details id="stored" class="payload" hidden><summary>Inspect Dragonfly fact document · JSON</summary><pre></pre></details>
-        </section>
       </div>
+
+      <div class="authoring" aria-label="Flow authoring">
+        <section class="panel source-panel" aria-labelledby="editor-heading">
+          <div class="section-head">
+            <h2 id="editor-heading">KFC editor</h2>
+          </div>
+          <form id="compile-form">
+            <label class="sr-only" for="source">KFC flow source</label>
+            <textarea id="source" placeholder="Loading flow…" spellcheck="false" autocapitalize="off" wrap="off" disabled></textarea>
+            <div class="editor-tools">
+              <button id="compile" type="submit" disabled>Compile flow</button>
+              <button id="restore" class="secondary" type="button" disabled>Restore example</button>
+            </div>
+          </form>
+          <p id="compile-status" class="hint" role="status">Connecting to the compiler…</p>
+        </section>
+
+        <details class="panel catalog-panel" open>
+          <summary class="section-head">
+            <h2>Service catalog</h2>
+            <span id="catalog-count" class="code"></span>
+          </summary>
+          <ul id="catalog" class="catalog" aria-label="Registered mock services"></ul>
+        </details>
+      </div>
+
+      <section class="panel timeline-panel" aria-labelledby="timeline-heading">
+        <div class="section-head"><h2 id="timeline-heading">Run timeline</h2></div>
+        <ol id="timeline" class="timeline" aria-label="Kafka events"></ol>
+        <p id="empty" class="hint">No Kafka messages yet.</p>
+        <details id="stored" class="payload" hidden><summary>Inspect Dragonfly fact document · JSON</summary><pre></pre></details>
+      </section>
     </div>
   </main>
 </body>

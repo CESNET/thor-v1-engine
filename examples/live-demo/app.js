@@ -67,7 +67,7 @@ function mockControls() {
   scenario.disabled = Boolean(busy) || !mock;
   score.disabled = Boolean(busy) || get("score-control").hidden;
   get("input-hint").textContent = mock ?
-    "The selected mock follows this override. Other mocks use their default fixtures." :
+    "Other mocks use their defaults." :
     "External adapter mode: mock controls are off.";
 }
 
@@ -195,26 +195,129 @@ function scheduleEdges() {
   edgeFrame = requestAnimationFrame(drawEdges);
 }
 
-function drawEdges() {
-  edgeFrame = undefined;
-  if (!edgeLayer || graph.getBoundingClientRect().width === 0) return;
-  const origin = graph.getBoundingClientRect();
-  edgeLayer.setAttribute("viewBox", `0 0 ${origin.width} ${origin.height}`);
-  edgeLayer.replaceChildren();
+const railPitch = 9;
+
+function routeConnections() {
+  const rails = { top: [], bottom: [] };
+  const gaps = new Map();
+  const inputs = new Map();
+  const outputs = new Map();
+  const append = (map, key, item) => {
+    if (!map.has(key)) map.set(key, []);
+    map.get(key).push(item);
+  };
+
   for (const edge of connections) {
     const from = cards.get(edge.from);
     const to = cards.get(edge.to);
-    const a = from.card.getBoundingClientRect();
-    const b = to.card.getBoundingClientRect();
+    edge.span = to.column - from.column;
+    // The compiler verifies acyclic flows; never draw a misleading backward wire.
+    if (edge.span < 1) continue;
+
+    edge.side = "direct";
+    const start = { edge, direction: "out" };
+    append(gaps, from.column, start);
+    if (edge.span > 1) {
+      // Prefer the nearest open outer band. Reuse a rail when column intervals don't overlap.
+      const preference = from.row + to.row < 1 ? "top" : "bottom";
+      const other = preference === "top" ? "bottom" : "top";
+      const available = side => {
+        const index = rails[side].findIndex(rail =>
+          rail.every(([left, right]) => right < from.column || left > to.column));
+        return index === -1 ? rails[side].length : index;
+      };
+      const preferLane = available(preference);
+      const otherLane = available(other);
+      edge.side = preferLane <= otherLane + 1 ? preference : other;
+      edge.rail = edge.side === preference ? preferLane : otherLane;
+      (rails[edge.side][edge.rail] ||= []).push([from.column, to.column]);
+      append(gaps, to.column - 1, { edge, direction: "in" });
+    }
+    append(outputs, edge.from, edge);
+    append(inputs, edge.to, edge);
+  }
+
+  const sideOrder = { top: 0, direct: 1, bottom: 2 };
+  const bySide = (a, b) => sideOrder[a.side] - sideOrder[b.side];
+  for (const [groups, endpoint, opposite] of [[outputs, "outPort", "to"], [inputs, "inPort", "from"]]) {
+    for (const edges of groups.values()) {
+      edges.sort((a, b) => bySide(a, b) || cards.get(a[opposite]).row - cards.get(b[opposite]).row);
+      edges.forEach((edge, index) => { edge[endpoint] = (index + 1) / (edges.length + 1); });
+    }
+  }
+  for (const wires of gaps.values()) {
+    wires.sort((a, b) => bySide(a.edge, b.edge) ||
+      (a.edge.outPort + a.edge.inPort) - (b.edge.outPort + b.edge.inPort));
+    wires.forEach(({edge, direction}, index) => {
+      edge[direction === "out" ? "outLane" : "inLane"] = (index + 1) / (wires.length + 1);
+    });
+  }
+
+  for (const side of ["top", "bottom"]) {
+    graph.style.setProperty(`--rail-${side}`, `${rails[side].length ? 5 + railPitch * rails[side].length : 0}px`);
+  }
+}
+
+function orthogonalPath(points) {
+  function approach([x, y], [toX, toY]) {
+    const distance = Math.abs(toX - x) + Math.abs(toY - y);
+    const ratio = distance ? Math.min(5 / distance, 0.45) : 0;
+    return [x + (toX - x) * ratio, y + (toY - y) * ratio];
+  }
+  let path = `M ${points[0].join(" ")}`;
+  for (let i = 1; i + 1 < points.length; i++) {
+    const here = points[i];
+    path += ` L ${approach(here, points[i - 1]).join(" ")} Q ${here.join(" ")} ${approach(here, points[i + 1]).join(" ")}`;
+  }
+  const [x, y] = points.at(-1);
+  // A bevel at the destination makes the dependency direction visible even on crossing wires.
+  return `${path} L ${x} ${y} M ${x - 6} ${y - 3.5} L ${x} ${y} L ${x - 6} ${y + 3.5}`;
+}
+
+function drawEdges() {
+  edgeFrame = undefined;
+  if (!edgeLayer || !cards.size) return;
+  const origin = graph.getBoundingClientRect();
+  if (!origin.width) return;
+  edgeLayer.setAttribute("viewBox", `0 0 ${origin.width} ${origin.height}`);
+  edgeLayer.replaceChildren();
+
+  // Layout reads are batched before replacing the SVG paths.
+  const rects = new Map([...cards].map(([id, item]) => [id, item.card.getBoundingClientRect()]));
+  const columns = [...graph.querySelectorAll(".graph-column")].map(column => column.getBoundingClientRect());
+  const top = Math.min(...columns.map(rect => rect.top)) - origin.top;
+  const bottom = Math.max(...[...rects.values()].map(rect => rect.bottom)) - origin.top;
+  const port = (rect, slot) => rect.top - origin.top + rect.height / 2 + (slot - .5) * Math.max(0, rect.height - 20);
+  const gap = (index, fraction) => {
+    const offset = columns[index].right - origin.left;
+    return offset + (columns[index + 1].left - columns[index].right) * fraction;
+  };
+
+  for (const edge of connections) {
+    if (edge.span < 1) continue;
+    const from = cards.get(edge.from);
+    const to = cards.get(edge.to);
+    const a = rects.get(edge.from);
+    const b = rects.get(edge.to);
     const x1 = a.right - origin.left;
-    const x2 = b.left - origin.left;
-    const y1 = (a.top + a.bottom) / 2 - origin.top;
-    const y2 = (b.top + b.bottom) / 2 - origin.top;
-    const middle = x1 + Math.max(12, (x2 - x1) / 2);
+    const x2 = b.left - origin.left - 2;
+    const y1 = port(a, edge.outPort);
+    const y2 = port(b, edge.inPort);
+    const exit = gap(from.column, edge.outLane);
+    let points;
+    if (edge.side === "direct") points = [[x1, y1], [exit, y1], [exit, y2], [x2, y2]];
+    else {
+      const railY = edge.side === "top" ? top - 7 - edge.rail * railPitch : bottom + 7 + edge.rail * railPitch;
+      const enter = gap(to.column - 1, edge.inLane);
+      points = [[x1, y1], [exit, y1], [exit, railY], [enter, railY], [enter, y2], [x2, y2]];
+    }
     const line = document.createElementNS(svgNs, "path");
     line.setAttribute("class", "edge-path");
-    line.setAttribute("d", `M ${x1} ${y1} C ${middle} ${y1}, ${middle} ${y2}, ${x2} ${y2}`);
-    if (edge.gate) line.dataset.kind = "gate";
+    line.setAttribute("d", orthogonalPath(points));
+    line.dataset.kind = edge.gate ? "gate" : "dependency";
+    line.dataset.span = edge.side === "direct" ? "adjacent" : "long";
+    line.dataset.from = edge.from;
+    line.dataset.to = edge.to;
     const fromState = from.card.dataset.state;
     const toState = to.card.dataset.state;
     line.dataset.state = fromState === "halt" || toState === "inactive" ? "blocked" :
@@ -255,15 +358,19 @@ function showGraph() {
   edgeLayer.setAttribute("class", "edges");
   edgeLayer.setAttribute("aria-hidden", "true");
   graph.append(edgeLayer);
+  let columnIndex = 0;
+  let previousPhase = "";
   for (const [, entries] of [...columns].sort(([a], [b]) => a - b)) {
     const phaseNumbers = [...new Set(entries.map(entry => entry.phase))].sort((a, b) => a - b);
     const allGates = entries.every(entry => entry.node.kind === "gate");
     const column = element("div", "", "graph-column");
     const label = allGates ? "Decision gate" : `Phase ${phaseNumbers.join(" / ")}`;
     const stack = element("div", "", "column-nodes");
-    column.append(element("div", label, "column-label"), stack);
+    const heading = element("div", !allGates && label === previousPhase ? "" : label, "column-label");
+    column.append(heading, stack);
+    if (!allGates) previousPhase = label;
 
-    for (const {node} of entries) {
+    for (const [entryIndex, {node}] of entries.entries()) {
       const definition = config.catalog.find(entry => entry.name === node.service);
       const kind = node.kind === "gate" ? "gate" : definition?.kind || "task";
       const card = element("article", "", "step");
@@ -288,10 +395,12 @@ function showGraph() {
       const report = element("div", "Waiting", "state");
       card.append(report);
       stack.append(card);
-      cards.set(node.id, {card, report});
+      cards.set(node.id, {card, report, column: columnIndex, row: (entryIndex + .5) / entries.length});
     }
     graph.append(column);
+    columnIndex++;
   }
+  routeConnections();
 
   get("flow-version").textContent = `FLOW ${config.flow.version.slice(0, 10)}`;
   get("artifact").hidden = false;
