@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>THOR V1 · Live flow demo</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <main>
+    <header>
+      <div class="eyebrow"><span class="dot"></span> THOR / V1 ENGINE</div>
+      <h1>One domain. One live run.</h1>
+      <p>Follow a synthetic domain through the real engine, from enlistment to the final write.</p>
+      <div class="stack"><span>LIVE ENGINE</span><span>KAFKA + DRAGONFLY</span><span id="adapter">CONNECTING</span></div>
+    </header>
+
+    <form id="run-form" class="panel controls">
+      <label>Domain<input id="domain" value="demo.example" required maxlength="230" spellcheck="false"></label>
+      <label id="scenario-control">Scenario
+        <select id="scenario">
+          <option value="success">Returns a score</option>
+          <option value="no-result">No result · skip</option>
+          <option value="timeout">No reply · timeout</option>
+        </select>
+      </label>
+      <label id="score-control">Mock score<input id="score" type="number" min="0" max="1" step="0.01" value="0.95" required></label>
+      <button id="submit" disabled>Run live <span aria-hidden="true">→</span></button>
+    </form>
+
+    <section class="panel">
+      <div class="section-head">
+        <h2>Execution graph</h2>
+        <span id="flow-version" class="code"></span>
+      </div>
+      <p id="status" role="status">Connecting to the local demo…</p>
+      <ol id="graph" class="graph" aria-label="Compiled flow and transport boundaries"></ol>
+      <p class="hint">Scores above 0.9 halt the flow. A skipped or timed-out step writes no score.</p>
+    </section>
+
+    <section class="panel">
+      <div class="section-head"><h2>Run timeline</h2><span class="code">ACTUAL KAFKA RECORDS</span></div>
+      <ol id="timeline" class="timeline" aria-label="Kafka events"></ol>
+      <p id="empty" class="hint">Run a scenario to see its messages here. Expand any message for its JSON.</p>
+      <details id="stored" hidden><summary>Dragonfly fact document</summary><pre></pre></details>
+    </section>
+  </main>
+</body>
+</html>

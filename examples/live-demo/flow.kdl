@@ -1,0 +1,7 @@
+step "score the domain" {
+    run demo_lexical
+}
+
+gate "score above threshold" {
+    eval lex_score gt=0.9
+}

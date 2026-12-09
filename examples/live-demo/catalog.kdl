@@ -1,0 +1,5 @@
+service demo_lexical {
+    requires-facts dn
+    provides-facts (number)lex_score
+    timeout 4000
+}
