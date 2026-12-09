@@ -22,6 +22,7 @@ from confluent_kafka import Consumer, Producer
 from confluent_kafka.admin import AdminClient, NewTopic
 
 from thor_engine.engine import Engine, EngineConfig
+from thor_engine.flow import Flow
 from thor_engine.kafka_transport import (
     DISPATCH_TOPIC_PREFIX,
     ENLIST_TOPIC,
@@ -40,13 +41,57 @@ STORE = "redis://127.0.0.1:16379"
 HOST = "127.0.0.1"
 PORT = 8780
 URL = f"http://{HOST}:{PORT}"
-SERVICE = "demo_lexical"
-DISPATCH = DISPATCH_TOPIC_PREFIX + SERVICE
-RESULT = RESULT_TOPIC_PREFIX + SERVICE
-TOPICS = (ENLIST_TOPIC, DISPATCH, RESULT, FINISH_TOPIC)
+DEFAULT_SERVICE = "demo_lexical"
+CATALOG = (
+    {
+        "name": "demo_dns",
+        "kind": "collector",
+        "description": "Returns a documentation IP and a TTL.",
+        "produces": ["dns.addresses", "dns.ttl"],
+    },
+    {
+        "name": "demo_registration",
+        "kind": "collector",
+        "description": "Returns the fixture registration age.",
+        "produces": ["registration.age_days"],
+    },
+    {
+        "name": DEFAULT_SERVICE,
+        "kind": "classifier",
+        "description": "Returns a configurable lexical score.",
+        "produces": ["lex_score"],
+    },
+    {
+        "name": "demo_page",
+        "kind": "collector",
+        "description": "Returns synthetic page features after DNS.",
+        "produces": ["page.title", "page.has_login_form"],
+    },
+    {
+        "name": "demo_context",
+        "kind": "classifier",
+        "description": "Returns a score after page and registration facts.",
+        "produces": ["context_score"],
+    },
+)
+FIXTURES: dict[str, dict[str, Any]] = {
+    "demo_dns": {"addresses": ["192.0.2.10"], "ttl": 300},
+    "demo_registration": {"age_days": 180},
+    DEFAULT_SERVICE: {"lex_score": 0.25},
+    "demo_page": {"title": "Synthetic example page", "has_login_form": False},
+    "demo_context": {"context_score": 0.35},
+}
+SCORE_FIELDS = {DEFAULT_SERVICE: "lex_score", "demo_context": "context_score"}
+DISPATCH_TOPICS = tuple(f"{DISPATCH_TOPIC_PREFIX}{service}" for service in FIXTURES)
+RESULT_TOPICS = tuple(f"{RESULT_TOPIC_PREFIX}{service}" for service in FIXTURES)
+TOPICS = (ENLIST_TOPIC, *DISPATCH_TOPICS, *RESULT_TOPICS, FINISH_TOPIC)
+MAX_SOURCE_BYTES = 12_288
 MAX_WAIT = 25
 DOMAIN = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.example")
 SCENARIOS = ("success", "no-result", "timeout")
+EVENT_ORDER = {
+    kind: i for i, kind in enumerate(("domain.enlist", "service.dispatch", "service.result", "domain.finish"))
+}
 
 
 def run_domain(domain: str, run_id: str) -> str:
@@ -57,11 +102,15 @@ def run_domain(domain: str, run_id: str) -> str:
     return f"run-{run_id.split('-')[0]}.{domain}"
 
 
-def mock_result(dispatch: Envelope, scenario: str, score: float) -> Envelope | None:
+def mock_result(dispatch: Envelope, scenario: str, score: float | None = None) -> Envelope | None:
     if scenario == "timeout":
         return None  # The engine's sweeper, not the mock, issues the actual timeout.
     data = dispatch.data
+    service = data["service"]
     success = scenario == "success"
+    facts = dict(FIXTURES[service]) if success else {}
+    if success and score is not None and service in SCORE_FIELDS:
+        facts[SCORE_FIELDS[service]] = score
     return Envelope(
         id=f"{dispatch.id}-mock",
         type="service.result",
@@ -73,9 +122,9 @@ def mock_result(dispatch: Envelope, scenario: str, score: float) -> Envelope | N
             "node_id": data["node_id"],
             "index_path": data["index_path"],
             "flow_version": data["flow_version"],
-            "service": data["service"],
+            "service": service,
             "outcome": "success" if success else "skip",
-            "facts": {"lex_score": score} if success else {},
+            "facts": facts,
             "error": None,
             "attempts": 1,
         },
@@ -111,6 +160,8 @@ class Run:
     domain: str
     scenario: str
     score: float
+    service: str
+    flow: Flow
     started: float = field(default_factory=time.monotonic)
     events: dict[str, dict[str, Any]] = field(default_factory=dict)
     store: dict[str, Any] | None = None
@@ -118,8 +169,23 @@ class Run:
 
     @property
     def finished(self) -> bool:
-        # The observer may read the finish topic before the result topic.
-        return all(topic in self.events for topic in TOPICS)
+        # Kafka can deliver records from separate topics in a different order.
+        # The fact store tells us which nodes actually ran; early halt and
+        # dependency skips must not require dispatches that never existed.
+        if self.store is None:
+            return False
+        records = {
+            (event["message"]["type"], event["message"]["data"].get("node_id")) for event in self.events.values()
+        }
+        required = {("domain.enlist", None), ("domain.finish", None)}
+        for node_id, settlement in self.store["settled"].items():
+            if node_id not in self.flow.nodes or self.flow.nodes[node_id].kind != "task":
+                continue
+            if settlement["status"] == "running" or "attempts" in settlement:
+                required.add(("service.dispatch", node_id))
+            if "attempts" in settlement:
+                required.add(("service.result", node_id))
+        return required <= records
 
     def expire(self) -> None:
         if not self.finished and not self.error and time.monotonic() - self.started > MAX_WAIT:
@@ -127,14 +193,79 @@ class Run:
 
 
 class Demo:
-    def __init__(self, artifact: dict[str, Any], use_mock: bool) -> None:
-        self.artifact = artifact
+    def __init__(self, flows: Path, use_mock: bool) -> None:
+        self.flows = flows
+        self.catalog_source = (HERE / "catalog.kdl").read_text(encoding="utf-8")
+        self.default_source = (HERE / "flow.kdl").read_text(encoding="utf-8")
+        self.source = self.default_source
+        self.artifact, self.flow = self.compile(self.source)
+        if self.flow.services != FIXTURES.keys():
+            raise ValueError("The starter flow must provision every demo catalog service.")
+        self.deploy(self.artifact)
         self.use_mock = use_mock
         self.lock = threading.Lock()
         self.stopping = threading.Event()
         self.current: Run | None = None
         self.failure: str | None = None
         self.enlist_producer = producer()
+
+    def compile(self, source: str) -> tuple[dict[str, Any], Flow]:
+        if not source.strip() or len(source.encode()) > MAX_SOURCE_BYTES:
+            raise ValueError("Enter a nonempty KFC flow smaller than 12 KiB.")
+        try:
+            artifact = compile_flow(source, self.catalog_source, flow_path="flow.kdl", catalog_path="catalog.kdl")
+        except RecursionError as exc:
+            raise ValueError("The flow is too deeply nested for the demo.") from exc
+        flow = Flow.from_artifact(artifact)  # Reject compiler features the current runtime cannot execute.
+        if not flow.services:
+            raise ValueError("Include at least one task from the demo catalog.")
+        if len(flow.nodes) > 16:
+            raise ValueError("Use at most 16 graph nodes in the demo.")
+        return artifact, flow
+
+    def deploy(self, artifact: dict[str, Any]) -> None:
+        payload = json.dumps(artifact)
+        path = self.flows / f"{artifact['version']}.json"
+        # Engine reads complete artifacts at enlist. Keep past versions in
+        # this disposable registry so existing domains remain pinned to them.
+        staging = self.flows / "next.tmp"
+        if not path.exists():
+            staging.write_text(payload, encoding="utf-8")
+            staging.replace(path)
+        staging.write_text(payload, encoding="utf-8")
+        staging.replace(self.flows / "current.json")
+
+    def require_idle(self) -> None:
+        if self.current is not None:
+            self.current.expire()
+            if not self.current.finished and not self.current.error:
+                raise RuntimeError("The previous run is still in progress.")
+
+    def set_source(self, source: Any) -> dict[str, Any]:
+        if not isinstance(source, str):
+            raise ValueError("Supply the edited KFC flow as source.")
+        with self.lock:
+            self.require_idle()
+            artifact, flow = self.compile(source)
+            self.deploy(artifact)
+            self.source, self.artifact, self.flow = source, artifact, flow
+            return self.flow_config()
+
+    def default_service(self) -> str:
+        return next(
+            (service for service in SCORE_FIELDS if service in self.flow.services),
+            next(service for service in FIXTURES if service in self.flow.services),
+        )
+
+    def flow_config(self) -> dict[str, Any]:
+        return {
+            "flow": self.artifact,
+            "mock": self.use_mock,
+            "source": self.source,
+            "defaultSource": self.default_source,
+            "catalog": CATALOG,
+            "defaultService": self.default_service(),
+        }
 
     def start(self, body: dict[str, Any]) -> str:
         scenario = body.get("scenario")
@@ -147,14 +278,15 @@ class Demo:
         if not isinstance(score, (int, float)) or isinstance(score, bool) or not 0 <= score <= 1:
             raise ValueError("Score must be a number from 0 to 1.")
         run_id = str(uuid.uuid4())
-        run = Run(run_id, run_domain(domain, run_id), scenario, float(score))
+        synthetic_domain = run_domain(domain, run_id)
         with self.lock:
             if self.failure:
                 raise RuntimeError(self.failure)
-            if self.current is not None:
-                self.current.expire()
-                if not self.current.finished and not self.current.error:
-                    raise RuntimeError("The previous run is still in progress.")
+            self.require_idle()
+            service = body.get("service", self.default_service())
+            if not isinstance(service, str) or service not in self.flow.services:
+                raise ValueError("Select an active service from the compiled flow.")
+            run = Run(run_id, synthetic_domain, scenario, float(score), service, self.flow)
             self.current = run
         try:
             publish(
@@ -184,7 +316,15 @@ class Demo:
             run.expire()
             return {
                 "domain": run.domain,
-                "events": [run.events[topic] for topic in TOPICS if topic in run.events],
+                "flowVersion": run.flow.version,
+                "events": sorted(
+                    run.events.values(),
+                    key=lambda event: (
+                        event["message"]["occurred_at"],
+                        EVENT_ORDER[event["message"]["type"]],
+                        event["key"],
+                    ),
+                ),
                 "finished": run.finished,
                 "error": run.error or self.failure,
                 "store": run.store,
@@ -197,30 +337,31 @@ class Demo:
         finally:
             store.close()
 
-    def record(self, store: DragonflyFactStoreAdapter, topic: str, envelope: Envelope) -> None:
+    def record(self, store: DragonflyFactStoreAdapter, topic: str, key: str, envelope: Envelope) -> None:
         with self.lock:
             run = self.current
             if run is None or (run.id, run.domain) != (envelope.correlation_id, envelope.domain):
                 return
             if topic == FINISH_TOPIC:
                 run.store = store.get_domain_document(envelope.domain)
-            run.events.setdefault(topic, {"topic": topic, "message": envelope.as_dict()})
+            run.events.setdefault(key, {"key": key, "topic": topic, "message": envelope.as_dict()})
 
     def respond(self) -> None:
         mock_producer = producer()
 
-        def mock(_topic: str, dispatch: Envelope) -> None:
+        def mock(_topic: str, _key: str, dispatch: Envelope) -> None:
             with self.lock:
                 run = self.current
                 if run is None or (run.id, run.domain) != (dispatch.correlation_id, dispatch.domain):
                     return
-            result = mock_result(dispatch, run.scenario, run.score)
-            if result is not None and not self.stopping.wait(0.7):
-                publish(mock_producer, RESULT, result)
+            controlled = run.service == dispatch.data["service"]
+            result = mock_result(dispatch, run.scenario if controlled else "success", run.score if controlled else None)
+            if result is not None and not self.stopping.wait(0.45):
+                publish(mock_producer, f"{RESULT_TOPIC_PREFIX}{dispatch.data['service']}", result)
 
-        self.consume((DISPATCH,), "mock", mock)
+        self.consume(DISPATCH_TOPICS, "mock", mock)
 
-    def consume(self, topics: tuple[str, ...], group: str, callback: Callable[[str, Envelope], None]) -> None:
+    def consume(self, topics: tuple[str, ...], group: str, callback: Callable[[str, str, Envelope], None]) -> None:
         consumer = Consumer(
             {
                 "bootstrap.servers": BROKER,
@@ -238,7 +379,8 @@ class Demo:
                         raise RuntimeError(str(error))
                     topic = message.topic()
                     if topic is not None:
-                        callback(topic, Envelope.from_json_bytes(message.value()))
+                        key = f"{topic}:{message.partition()}:{message.offset()}"
+                        callback(topic, key, Envelope.from_json_bytes(message.value()))
         finally:
             consumer.close()
 
@@ -297,7 +439,9 @@ class Handler(BaseHTTPRequestHandler):
             file, kind = assets[self.path]
             self.reply((HERE / file).read_bytes(), f"{kind}; charset=utf-8")
         elif self.path == "/api/flow":
-            self.json_reply({"flow": self.demo.artifact, "mock": self.demo.use_mock})
+            with self.demo.lock:
+                config = self.demo.flow_config()
+            self.json_reply(config)
         elif self.path.startswith("/api/runs/"):
             snapshot = self.demo.snapshot(self.path.removeprefix("/api/runs/"))
             if snapshot is None:
@@ -310,26 +454,32 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         if not self.valid_host():
             return
-        if self.path != "/api/runs":
+        if self.path not in {"/api/runs", "/api/compile"}:
             self.json_reply({"error": "Not found."}, HTTPStatus.NOT_FOUND)
             return
         if self.headers.get("Origin") != URL or self.headers.get_content_type() != "application/json":
-            self.json_reply({"error": "Only the local demo UI can submit a run."}, HTTPStatus.FORBIDDEN)
+            self.json_reply({"error": "Only the local demo UI can submit changes."}, HTTPStatus.FORBIDDEN)
             return
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            if not 0 < length <= 2048:
+            limit = 2048 if self.path == "/api/runs" else MAX_SOURCE_BYTES * 6 + 512
+            if not 0 < length <= limit:
                 raise ValueError("Invalid request length.")
             body = json.loads(self.rfile.read(length))
             if not isinstance(body, dict):
                 raise ValueError("Request must be a JSON object.")
-            run_id = self.demo.start(body)
-        except (ValueError, UnicodeError) as exc:
+            if self.path == "/api/compile":
+                result = self.demo.set_source(body.get("source"))
+                http_status = HTTPStatus.OK
+            else:
+                result = {"id": self.demo.start(body)}
+                http_status = HTTPStatus.ACCEPTED
+        except ValueError as exc:
             self.json_reply({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
         except RuntimeError as exc:
             self.json_reply({"error": str(exc)}, HTTPStatus.CONFLICT)
         else:
-            self.json_reply({"id": run_id}, HTTPStatus.ACCEPTED)
+            self.json_reply(result, http_status)
 
     def log_message(self, _format: str, *_args: Any) -> None:
         pass  # The repeated UI polls would drown out actual engine logs.
@@ -340,16 +490,16 @@ def main() -> None:
     parser.add_argument("--no-mock", action="store_true", help="Leave dispatches unanswered for a compatible adapter.")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
-    artifact = compile_flow((HERE / "flow.kdl").read_text(), (HERE / "catalog.kdl").read_text())
     with TemporaryDirectory(prefix="thor-v1-demo-") as directory:
         flows = Path(directory)
-        (flows / "current.json").write_text(json.dumps(artifact), encoding="utf-8")
-        demo = Demo(artifact, not args.no_mock)
+        demo = Demo(flows, not args.no_mock)
         with ThreadingHTTPServer((HOST, PORT), partial(Handler, demo=demo)) as server:
             admin = AdminClient({"bootstrap.servers": BROKER})
             for future in admin.create_topics([NewTopic(topic, 1, 1) for topic in TOPICS]).values():
                 future.result(timeout=10)
-            engine = Engine.from_config(EngineConfig(flows, BROKER, "thor-live-demo-engine", STORE))
+            engine = Engine.from_config(
+                EngineConfig(flows, BROKER, "thor-live-demo-engine", STORE, flows_refresh_seconds=0)
+            )
             threads = [demo.worker(engine.run), demo.worker(demo.observe)]
             if demo.use_mock:
                 threads.append(demo.worker(demo.respond))

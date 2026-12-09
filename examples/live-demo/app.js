@@ -1,15 +1,30 @@
 "use strict";
 
 const get = id => document.getElementById(id);
-const form = get("run-form");
+const source = get("source");
+const compile = get("compile");
+const restore = get("restore");
 const submit = get("submit");
+const service = get("service");
 const scenario = get("scenario");
 const score = get("score");
-const status = get("status");
-const steps = {};
-let mode = "mock";
-let task;
-let gate;
+const statusLine = get("status");
+const graph = get("graph");
+const svgNs = "http://www.w3.org/2000/svg";
+const cards = new Map();
+const timelineRows = new Map();
+let config;
+let busy;
+let connections = [];
+let edgeLayer;
+let edgeFrame;
+
+function element(tag, text, className) {
+  const item = document.createElement(tag);
+  item.textContent = text;
+  if (className) item.className = className;
+  return item;
+}
 
 async function request(url, options) {
   const response = await fetch(url, options);
@@ -18,97 +33,383 @@ async function request(url, options) {
   return data;
 }
 
+function post(url, data) {
+  return request(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(data),
+  });
+}
+
 function announce(text, error = false) {
-  if (status.textContent !== text) status.textContent = text;
-  status.classList.toggle("error", error);
+  if (statusLine.textContent !== text) statusLine.textContent = text;
+  statusLine.classList.toggle("error", error);
 }
 
-function element(tag, text, className) {
-  const el = document.createElement(tag);
-  el.textContent = text;
-  if (className) el.className = className;
-  return el;
+function compileStatus(text, tone = "") {
+  const line = get("compile-status");
+  if (line.textContent !== text) line.textContent = text;
+  line.dataset.tone = tone;
 }
 
-function step(key, kind, title) {
-  const card = element("li", "", "step");
-  const state = element("div", "Waiting", "state");
-  card.append(element("div", kind, "kind"), element("strong", title), state);
-  get("graph").append(card);
-  steps[key] = {card, state};
+function dirty() {
+  return config && source.value !== config.source;
 }
 
-function state(key, type, text) {
-  const entry = steps[key];
-  entry.card.dataset.state = type;
-  entry.state.textContent = text;
+function mockControls() {
+  const mock = config?.mock;
+  const target = config?.catalog.find(entry => entry.name === service.value);
+  const isClassifier = target?.kind === "classifier";
+  get("service-control").hidden = !mock;
+  get("scenario-control").hidden = !mock;
+  get("score-control").hidden = !mock || !isClassifier || scenario.value !== "success";
+  service.disabled = Boolean(busy) || !mock;
+  scenario.disabled = Boolean(busy) || !mock;
+  score.disabled = Boolean(busy) || get("score-control").hidden;
+  get("input-hint").textContent = mock ?
+    "The selected mock follows this override. Other mocks use their default fixtures." :
+    "External adapter mode: mock controls are off.";
 }
 
-function reset() {
-  for (const key of Object.keys(steps)) state(key, "waiting", "Waiting");
+function syncControls() {
+  source.disabled = !config || Boolean(busy);
+  compile.disabled = !dirty() || Boolean(busy);
+  restore.disabled = !config || Boolean(busy) || source.value === config.defaultSource;
+  submit.disabled = !config || Boolean(busy) || Boolean(dirty());
+  get("domain").disabled = Boolean(busy);
+  mockControls();
+}
+
+function markDraft() {
+  if (dirty()) compileStatus("Uncompiled edits. Compile this draft before running.", "draft");
+  else compileStatus("Current source is compiled and ready.", "ok");
+  syncControls();
+}
+
+function showCatalog() {
+  const list = get("catalog");
+  list.replaceChildren();
+  get("catalog-count").textContent = `${config.catalog.length} ENTRIES`;
+  for (const entry of config.catalog) {
+    const row = element("li", "");
+    const name = element("div", "", "catalog-name");
+    const kind = element("span", entry.kind, "kind");
+    kind.dataset.kind = entry.kind;
+    name.append(element("strong", entry.name), kind);
+    row.append(name, element("p", entry.description));
+    if (entry.produces?.length) row.append(element("div", `→ ${entry.produces.join(" · ")}`, "catalog-facts"));
+    list.append(row);
+  }
+
+  const previous = service.value;
+  const active = new Set(config.flow.nodes.filter(node => node.kind === "task").map(node => node.service));
+  const controls = config.catalog.filter(entry => active.has(entry.name));
+  service.replaceChildren();
+  for (const entry of controls) {
+    const option = element("option", entry.name);
+    option.value = entry.name;
+    service.append(option);
+  }
+  service.value = active.has(previous) ? previous : config.defaultService;
+}
+
+function outputs(node) {
+  if (node.kind === "gate") return node.on_pass ? [node.on_pass] : [];
+  return (node.produces || []).map(fact => node.scope ? `${node.scope}.${fact}` : fact);
+}
+
+function related(a, b) {
+  return a === b || a.startsWith(`${b}.`) || b.startsWith(`${a}.`);
+}
+
+function dependencies(nodes) {
+  const edges = new Map(nodes.map(node => [node.id, []]));
+  for (const node of nodes) {
+    for (const other of nodes) {
+      if (node.id === other.id) continue;
+      const settled = (node.wait_for_settled || []).includes(other.id);
+      const fact = (node.wait_for_facts || []).some(need => outputs(other).some(output => related(need, output)));
+      if (settled || fact) {
+        edges.get(node.id).push({ from: other.id, to: node.id, gate: fact && other.kind === "gate" });
+      }
+    }
+  }
+  return edges;
+}
+
+function conditionLabel(rule) {
+  if (!rule) return "";
+  if (rule.op === "not") return `not (${conditionLabel(rule.operand)})`;
+  if (rule.op === "any" || rule.op === "all") {
+    const children = rule.operands.map(conditionLabel);
+    if (children.length === 1 && !rule.key) return children[0];
+    const joiner = rule.op === "any" ? " or " : " and ";
+    return `${rule.key ? `${rule.op} ${rule.key}: ` : ""}(${children.join(joiner)})`;
+  }
+  if (rule.op !== "eval") return rule.op;
+  const signs = {gt: ">", gte: "≥", lt: "<", lte: "≤", eq: "=", ne: "≠", in: "in"};
+  const predicates = Object.entries(rule).flatMap(([op, value]) => {
+    if (op === "exists") return [`${rule.key} ${value ? "exists" : "is absent"}`];
+    return op in signs ? [`${rule.key} ${signs[op]} ${JSON.stringify(value)}`] : [];
+  });
+  return predicates.join(" and ") || rule.key;
+}
+
+function scheduleEdges() {
+  if (edgeFrame) cancelAnimationFrame(edgeFrame);
+  edgeFrame = requestAnimationFrame(drawEdges);
+}
+
+function drawEdges() {
+  edgeFrame = undefined;
+  if (!edgeLayer || graph.getBoundingClientRect().width === 0) return;
+  const origin = graph.getBoundingClientRect();
+  edgeLayer.setAttribute("viewBox", `0 0 ${origin.width} ${origin.height}`);
+  edgeLayer.replaceChildren();
+  for (const edge of connections) {
+    const from = cards.get(edge.from);
+    const to = cards.get(edge.to);
+    const a = from.card.getBoundingClientRect();
+    const b = to.card.getBoundingClientRect();
+    const x1 = a.right - origin.left;
+    const x2 = b.left - origin.left;
+    const y1 = (a.top + a.bottom) / 2 - origin.top;
+    const y2 = (b.top + b.bottom) / 2 - origin.top;
+    const middle = x1 + Math.max(12, (x2 - x1) / 2);
+    const line = document.createElementNS(svgNs, "path");
+    line.setAttribute("class", "edge-path");
+    line.setAttribute("d", `M ${x1} ${y1} C ${middle} ${y1}, ${middle} ${y2}, ${x2} ${y2}`);
+    if (edge.gate) line.dataset.kind = "gate";
+    const fromState = from.card.dataset.state;
+    const toState = to.card.dataset.state;
+    line.dataset.state = fromState === "halt" || toState === "inactive" ? "blocked" :
+      fromState === "done" && ["active", "done", "halt", "warn"].includes(toState) ? "live" : "idle";
+    edgeLayer.append(line);
+  }
+}
+
+function showGraph() {
+  graph.replaceChildren();
+  cards.clear();
+  const nodes = config.flow.nodes;
+  const incoming = dependencies(nodes);
+  connections = [...incoming.values()].flat();
+  const coordinates = new Map();
+
+  function locate(id, visiting = new Set()) {
+    if (coordinates.has(id)) return coordinates.get(id);
+    if (visiting.has(id)) return { depth: 0, phase: 1 };
+    const seen = new Set(visiting).add(id);
+    const spot = { depth: 0, phase: 1 };
+    for (const edge of incoming.get(id)) {
+      const parent = locate(edge.from, seen);
+      spot.depth = Math.max(spot.depth, parent.depth + 1);
+      spot.phase = Math.max(spot.phase, parent.phase + Number(edge.gate));
+    }
+    coordinates.set(id, spot);
+    return spot;
+  }
+
+  const columns = new Map();
+  for (const node of nodes) {
+    const {depth, phase} = locate(node.id);
+    if (!columns.has(depth)) columns.set(depth, []);
+    columns.get(depth).push({node, phase});
+  }
+  edgeLayer = document.createElementNS(svgNs, "svg");
+  edgeLayer.setAttribute("class", "edges");
+  edgeLayer.setAttribute("aria-hidden", "true");
+  graph.append(edgeLayer);
+  for (const [, entries] of [...columns].sort(([a], [b]) => a - b)) {
+    const phaseNumbers = [...new Set(entries.map(entry => entry.phase))].sort((a, b) => a - b);
+    const allGates = entries.every(entry => entry.node.kind === "gate");
+    const column = element("div", "", "graph-column");
+    const label = allGates ? "Decision gate" : `Phase ${phaseNumbers.join(" / ")}`;
+    const stack = element("div", "", "column-nodes");
+    column.append(element("div", label, "column-label"), stack);
+
+    for (const {node} of entries) {
+      const definition = config.catalog.find(entry => entry.name === node.service);
+      const kind = node.kind === "gate" ? "gate" : definition?.kind || "task";
+      const card = element("article", "", "step");
+      const badge = element("div", kind, "kind");
+      badge.dataset.kind = kind;
+      const title = node.kind === "gate" ? (node.case || node.id.split(":").at(-1)).replaceAll("-", " ") :
+        node.service.replace(/^demo_/, "").replaceAll("_", " ");
+      card.append(badge, element("strong", title));
+      if (node.kind === "gate") card.append(element("div", conditionLabel(node.condition), "condition"));
+      else if (node.timeout_ms) card.append(element("div", `${node.timeout_ms / 1000}s deadline`, "condition"));
+      const waits = incoming.get(node.id).map(edge => edge.from).join(", ");
+      card.title = waits ? `${node.id} · dependencies: ${waits}` : node.id;
+      const report = element("div", "Waiting", "state");
+      card.append(report);
+      stack.append(card);
+      cards.set(node.id, {card, report});
+    }
+    graph.append(column);
+  }
+
+  get("flow-version").textContent = `FLOW ${config.flow.version.slice(0, 10)}`;
+  get("artifact").hidden = false;
+  get("artifact").querySelector("pre").textContent = JSON.stringify(config.flow, null, 2);
+  scheduleEdges();
+}
+
+function graphState(id, state, text) {
+  const item = cards.get(id);
+  if (!item) return;
+  item.card.dataset.state = state;
+  if (item.report.textContent !== text) item.report.textContent = text;
+}
+
+function clearRun() {
+  for (const id of cards.keys()) graphState(id, "idle", "Waiting");
   get("timeline").replaceChildren();
+  timelineRows.clear();
   get("stored").hidden = true;
   get("stored").open = false;
   get("empty").hidden = false;
+  get("trace-count").textContent = "";
+  scheduleEdges();
 }
 
 function timeline(events) {
   const list = get("timeline");
-  const rendered = new Map([...list.children].map(node => [node.dataset.topic, node]));
-  events.forEach(({topic, message}, i) => {
-    if (rendered.has(topic)) return;
-    const li = element("li", "");
-    li.dataset.topic = topic;
-    const details = element("details", "");
-    const summary = element("summary", "");
-    const stamp = element("time", new Date(message.occurred_at).toLocaleTimeString());
-    stamp.dateTime = message.occurred_at;
-    summary.append(stamp, element("strong", message.type), element("span", topic, "code"));
-    details.append(summary, element("pre", JSON.stringify(message, null, 2)));
-    li.append(details);
-    list.insertBefore(li, list.children[i] || null);
+  events.forEach(({topic, message, key}, index) => {
+    const record = key || `${topic}:${message.id}`;
+    let row = timelineRows.get(record);
+    if (!row) {
+      row = element("li", "");
+      const detail = element("details", "", "payload");
+      const summary = element("summary", "");
+      const stamp = element("time", new Date(message.occurred_at).toLocaleTimeString());
+      stamp.dateTime = message.occurred_at;
+      summary.append(stamp, element("strong", message.type));
+      if (message.data.node_id) summary.append(element("span", message.data.node_id, "trace-node code"));
+      summary.append(element("span", topic, "code"));
+      detail.append(summary, element("pre", JSON.stringify(message, null, 2)));
+      row.append(detail);
+      timelineRows.set(record, row);
+    }
+    if (list.children[index] !== row) list.insertBefore(row, list.children[index] || null);
   });
   get("empty").hidden = events.length > 0;
+  get("trace-count").textContent = events.length ? `${events.length} RECORDS` : "";
+}
+
+function formatFacts(facts) {
+  const entries = Object.entries(facts || {});
+  if (!entries.length) return "Returned";
+  const scoreEntry = entries.find(([key, value]) => key.endsWith("score") && typeof value === "number");
+  if (scoreEntry) return `Score ${scoreEntry[1]}`;
+  return `${entries.length} ${entries.length === 1 ? "fact" : "facts"} returned`;
 }
 
 function render(run) {
-  const messages = Object.fromEntries(run.events.map(({message}) => [message.type, message]));
-  const result = messages["service.result"]?.data;
-  const finish = messages["domain.finish"]?.data;
-  if (messages["domain.enlist"]) state("enlist", "done", run.domain);
-  if (messages["service.dispatch"]) state("task", "active", "Dispatched");
-  if (result?.outcome === "success") state("task", "done", `Score ${result.facts.lex_score}`);
-  else if (result?.outcome === "skip") state("task", "warn", "Skipped · no result");
-  else if (result?.error?.code === "timeout") state("task", "warn", "Timeout issued by engine");
-  else if (result) state("task", "warn", `Error · ${result.error?.code || "unknown"}`);
-  if (finish) {
-    const gateStatus = finish.verdict_gate === gate.id ? "Halted here" :
-      run.store?.[gate.on_pass] === true ? "Passed" : "No recorded decision";
-    state("gate", "done", gateStatus);
-    state("finish", "done", finish.state);
-    get("stored").hidden = !run.store;
+  const dispatches = new Map();
+  const results = new Map();
+  let finish;
+  for (const {message} of run.events) {
+    const {type, data} = message;
+    if (type === "domain.finish") finish = data;
+    if (type === "service.dispatch") dispatches.set(data.node_id, data);
+    if (type === "service.result") results.set(data.node_id, data);
+  }
+
+  for (const node of config.flow.nodes) {
+    const settled = run.store?.settled?.[node.id];
+    const result = results.get(node.id);
+    if (node.kind === "gate" && finish?.verdict_gate === node.id) graphState(node.id, "halt", "Halted here");
+    else if (node.kind === "gate" && run.store?.[node.on_pass] === true) graphState(node.id, "done", "Passed");
+    else if (!finish && node.kind === "gate" &&
+      connections.some(edge => edge.gate && edge.from === node.id && dispatches.has(edge.to))) {
+      // A dispatch that required the gate's pass fact is evidence of a pass. The terminal store confirms it.
+      graphState(node.id, "done", "Passed · downstream dispatched");
+    }
+    else if (result?.error?.code === "timeout") graphState(node.id, "warn", "Timed out by engine");
+    else if (result?.outcome === "skip") graphState(node.id, "warn", "Skipped · no result");
+    else if (settled?.status === "skipped") graphState(node.id, "warn", "Skipped · unmet dependency");
+    else if (settled?.status === "failed" || (result && result.outcome !== "success")) {
+      graphState(node.id, "warn", `Failed${result?.error?.code ? ` · ${result.error.code}` : ""}`);
+    } else if (result?.outcome === "success") graphState(node.id, "done", formatFacts(result.facts));
+    else if (settled?.status === "done") graphState(node.id, "done", "Settled");
+    else if (dispatches.has(node.id) && finish?.state === "halted") graphState(node.id, "inactive", "Unsettled at halt");
+    else if (dispatches.has(node.id)) graphState(node.id, "active", "Dispatched");
+    else if (finish?.state === "halted") graphState(node.id, "inactive", "Not run · halted upstream");
+    else if (run.finished) graphState(node.id, "inactive", "Not run");
+  }
+
+  timeline(run.events);
+  if (run.store) {
+    get("stored").hidden = false;
     get("stored").querySelector("pre").textContent = JSON.stringify(run.store, null, 2);
   }
-  timeline(run.events);
   if (run.error) announce(run.error, true);
-  else if (run.finished) announce(`Finished: ${finish.state} · ${run.domain}`);
-  else announce(`Running ${run.domain}…`);
+  else if (run.finished && finish) {
+    const state = finish.state === "halted" ? `Halted${finish.verdict ? ` · ${finish.verdict}` : ""}` : "Finished · exhausted";
+    announce(`${state} · ${run.domain}`);
+  } else announce(`Running ${run.domain}…`);
+  scheduleEdges();
 }
 
-scenario.addEventListener("change", () => { score.disabled = scenario.value !== "success"; });
-form.addEventListener("submit", async event => {
+function selectConfig(next) {
+  config = next;
+  source.value = config.source;
+  get("adapter").textContent = config.mock ? "SYNTHETIC MOCKS" : "EXTERNAL ADAPTER";
+  showCatalog();
+  showGraph();
+  clearRun();
+  announce("Ready to run the compiled flow.");
+  markDraft();
+}
+
+source.addEventListener("input", markDraft);
+restore.addEventListener("click", () => {
+  source.value = config.defaultSource;
+  markDraft();
+  source.focus();
+});
+service.addEventListener("change", mockControls);
+scenario.addEventListener("change", mockControls);
+new ResizeObserver(scheduleEdges).observe(graph);
+
+get("compile-form").addEventListener("submit", async event => {
   event.preventDefault();
-  submit.disabled = true;
-  reset();
-  announce("Enlisting synthetic domain…");
+  if (busy || !dirty()) return;
+  busy = "compile";
+  syncControls();
+  compileStatus("Compiling KFC…");
   try {
-    const {id} = await request("/api/runs", {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({domain: get("domain").value, scenario: scenario.value, score: Number(score.value || 0)}),
-    });
+    selectConfig(await post("/api/compile", {source: source.value}));
+  } catch (error) {
+    compileStatus(`Compile failed. Previous graph is unchanged.\n${error.message}`, "error");
+  } finally {
+    busy = undefined;
+    syncControls();
+  }
+});
+
+get("run-form").addEventListener("submit", async event => {
+  event.preventDefault();
+  if (busy || !config || dirty()) return;
+  const payload = {
+    domain: get("domain").value,
+    service: config.mock ? service.value : config.defaultService,
+    scenario: config.mock ? scenario.value : "success",
+    score: score.disabled ? 0 : Number(score.value),
+  };
+  busy = "run";
+  syncControls();
+  clearRun();
+  announce("Enlisting synthetic domain…");
+  const version = config.flow.version;
+  try {
+    const {id} = await post("/api/runs", payload);
     for (;;) {
       const run = await request(`/api/runs/${id}`);
+      if (run.flowVersion && run.flowVersion !== version) {
+        throw new Error("The compiled flow changed in another window. Reload to see the active graph.");
+      }
       render(run);
       if (run.finished || run.error) break;
       await new Promise(resolve => setTimeout(resolve, 220));
@@ -116,28 +417,16 @@ form.addEventListener("submit", async event => {
   } catch (error) {
     announce(error.message, true);
   } finally {
-    submit.disabled = false;
+    busy = undefined;
+    syncControls();
   }
 });
 
 (async () => {
   try {
-    const config = await request("/api/flow");
-    mode = config.mock ? "MOCK ADAPTER" : "EXTERNAL ADAPTER";
-    task = config.flow.nodes.find(node => node.kind === "task");
-    gate = config.flow.nodes.find(node => node.kind === "gate");
-    get("adapter").textContent = mode;
-    get("flow-version").textContent = `FLOW ${config.flow.version.slice(0, 10)}`;
-    get("scenario-control").hidden = !config.mock;
-    get("score-control").hidden = !config.mock;
-    if (!config.mock) score.disabled = true;
-    step("enlist", "01 · INPUT", "Enlist domain");
-    step("task", `02 · ${mode}`, task.service);
-    step("gate", "03 · ENGINE", "Score > 0.9?");
-    step("finish", "04 · STORED", "Finish domain");
-    announce("Ready. Every click starts a fresh run on the isolated stack.");
-    submit.disabled = false;
+    selectConfig(await request("/api/flow"));
   } catch (error) {
     announce(error.message, true);
+    compileStatus(error.message, "error");
   }
 })();

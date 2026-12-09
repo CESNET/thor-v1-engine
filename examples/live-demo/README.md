@@ -1,10 +1,10 @@
 # THOR V1 live demo
 
-Follow one synthetic domain through the real engine, Kafka and Dragonfly.
-The lexical service is a **mock**: it never resolves or contacts the domain.
-You can make it return a score, report no result, or let the real engine time
-it out. The screen only advances on Kafka records and the final fact document,
-not on a recording or a frontend timer.
+A small, runnable demonstration of the boundary between the **service catalog**,
+a **KFC flow**, and the **V1 engine**. The browser compiles the flow you give it;
+the actual engine executes the resulting artifact over Kafka and stores the
+facts in Dragonfly. The collectors and classifiers are deterministic mocks:
+they never resolve or contact the domain.
 
 ## Run locally
 
@@ -15,40 +15,45 @@ daemon with Compose. From the repository root:
 ./examples/live-demo/run.sh
 ```
 
-Open **http://127.0.0.1:8780**. Initial startup can take a minute. Try:
+Open **http://127.0.0.1:8780**. Initial startup can take a minute. Ports **8780,
+19092 and 16379** must be free. The demo binds to IPv4 loopback and uses a
+fresh Compose project, broker and database, separate from the repo's default
+stack. Ctrl-C tears down only the demo project and its disposable state.
 
-| Scenario | What to look for |
-| --- | --- |
-| Returns a score, 0.95 | Collector result arrives and the gate halts the flow. |
-| Returns a score, 0.25 | The same gate lets the flow through; it finishes exhausted. |
-| No result | The mock publishes `skip`. No score is stored. |
-| Timeout | The mock stays silent. The engine's four-second deadline generates an error result with code `timeout`. |
+## A short walkthrough
 
-Expand an event to see its message, or open the final Dragonfly document to
-see the stored facts and node settlements. The timeline groups records in
-flow order; the displayed timestamps come from the messages. Each run gets
-a fresh key such as `run-12345678.demo.example` because the engine intentionally
-ignores a second enlist of the same domain.
+1. **Catalog:** see what the DNS, registration, page, lexical and contextual mocks produce.
+2. **Flow:** start from the built-in KFC source. Its first stage gathers synthetic
+   DNS and registration facts and computes a lexical score. The gate can stop the run before
+   the second stage, which gathers synthetic page facts and runs a contextual classifier.
+3. **Compile:** see the graph built from the artifact, including dependencies,
+   gate conditions and the artifact version. Invalid edits leave the last
+   compiled artifact intact. Compile a valid edit before trying it in a run.
+4. **Run:** use a reserved domain such as `demo.example`. With the lexical mock selected and a high score
+   (0.95), the gate should halt and no second-stage dispatch should appear.
+   Lower the score (0.25), and the second stage should run with the same flow.
+   For a third example, change the gate threshold from 0.9 to 0.2 in KFC, recompile,
+   and run again with the score still at 0.25 to show that the engine now uses the new graph.
+5. **Inspect:** open a timeline event for its Kafka message or the final
+   Dragonfly document for stored facts and node settlements. The graph reflects
+   real events; a final decision from stored facts is not a fabricated Kafka
+   event. “Exhausted” means the graph ran out of eligible work, not an engine
+   failure.
 
-The launcher compiles the KDL on every start. It uses a fresh Compose project
-with no persistent state and stops only that project on Ctrl-C. It does not
-use the repo's default Compose project or environment variables that point at
-another Kafka or Dragonfly. All demo ports bind to IPv4 loopback; **8780, 19092
-and 16379** must be free. Do not bind the demo to a shared network. The examples
-do not initiate any network connection to the domains typed into the UI.
+Select a mock service to make that service report no result or stay silent
+until the engine times it out. Each run gets a fresh key such as
+`run-12345678.demo.example`; the engine intentionally ignores a second enlist
+of the same domain.
 
-## Adapter boundary
+## Scope
 
-The mock is not part of the engine. It consumes `thor.dispatch.demo_lexical`
-and publishes `thor.result.demo_lexical` under the V1 message contract. A
-compatible adapter can take its place on the **isolated** demo broker:
-`./examples/live-demo/run.sh --no-mock` switches off the mock and its scenario
-controls. An adapter needs the catalog's service name and fact shape (in this
-example, numeric `lex_score`), preserves the Kafka key/domain, correlation ID,
-node ID, index path and flow version, and publishes a contract-compatible
-outcome. For a different service, make a matching demo catalog and flow;
-the example is not a generic graph editor. No real collector is bundled,
-and the example is restricted to reserved `.example` names.
+The editor is for the catalog and graph shapes supported by this example,
+not a hosted KFC playground or a connection to a THOR deployment. It accepts
+only synthetic `.example` names. No network lookups, real collector, production
+credentials, or production endpoints are involved. The mock adapters consume
+the same dispatch and publish the same result envelopes as V1 services.
+A replacement would have to match the service name, required/produced facts
+and envelope contract on an isolated broker.
 
 ## Verify the demo
 
@@ -58,6 +63,5 @@ In a second terminal, with the demo running in mock mode:
 uv run --no-sync python examples/live-demo/smoke.py
 ```
 
-This submits the four cases above through the same HTTP API as the UI and
-checks the four Kafka messages plus the fact document for each. It does not
-contact the submitted domain or query any deployment.
+The check uses the same local API as the browser and verifies both gate paths
+using Kafka records and the final stored state.

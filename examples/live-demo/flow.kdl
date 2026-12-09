@@ -1,7 +1,18 @@
-step "score the domain" {
+step "triage with cheap signals" {
+    run demo_dns
+    run demo_registration
     run demo_lexical
 }
 
-gate "score above threshold" {
+gate "high lexical score" case="stop-after-triage" {
     eval lex_score gt=0.9
+}
+
+step "enrich the remaining domains" {
+    run demo_page
+    run demo_context
+}
+
+gate "high context score" case="stop-after-enrichment" {
+    eval context_score gt=0.8
 }

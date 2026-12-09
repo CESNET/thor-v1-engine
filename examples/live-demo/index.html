@@ -3,48 +3,103 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>THOR V1 · Live flow demo</title>
+  <title>THOR V1 · Flow studio</title>
   <link rel="stylesheet" href="/style.css">
   <script src="/app.js" defer></script>
 </head>
 <body>
   <main>
-    <header>
-      <div class="eyebrow"><span class="dot"></span> THOR / V1 ENGINE</div>
-      <h1>One domain. One live run.</h1>
-      <p>Follow a synthetic domain through the real engine, from enlistment to the final write.</p>
+    <header class="masthead">
+      <div>
+        <div class="eyebrow"><span class="dot"></span> THOR / V1 ENGINE</div>
+        <h1>Flow studio</h1>
+        <p>Write a flow, compile it, then watch a synthetic domain take its real path through the engine.</p>
+      </div>
       <div class="stack"><span>LIVE ENGINE</span><span>KAFKA + DRAGONFLY</span><span id="adapter">CONNECTING</span></div>
     </header>
 
-    <form id="run-form" class="panel controls">
-      <label>Domain<input id="domain" value="demo.example" required maxlength="230" spellcheck="false"></label>
-      <label id="scenario-control">Scenario
-        <select id="scenario">
-          <option value="success">Returns a score</option>
-          <option value="no-result">No result · skip</option>
-          <option value="timeout">No reply · timeout</option>
-        </select>
-      </label>
-      <label id="score-control">Mock score<input id="score" type="number" min="0" max="1" step="0.01" value="0.95" required></label>
-      <button id="submit" disabled>Run live <span aria-hidden="true">→</span></button>
-    </form>
+    <div class="studio">
+      <aside class="authoring" aria-label="Flow authoring">
+        <section class="panel source-panel" aria-labelledby="editor-heading">
+          <div class="section-head">
+            <h2 id="editor-heading"><span class="section-index">01</span> Flow source</h2>
+            <span class="code">KFC / KDL</span>
+          </div>
+          <form id="compile-form">
+            <label class="sr-only" for="source">KFC flow source</label>
+            <textarea id="source" placeholder="Loading flow…" spellcheck="false" autocapitalize="off" disabled></textarea>
+            <div class="editor-tools">
+              <button id="compile" type="submit" disabled>Compile flow</button>
+              <button id="restore" class="secondary" type="button" disabled>Restore example</button>
+            </div>
+          </form>
+          <p id="compile-status" class="hint" role="status">Connecting to the compiler…</p>
+        </section>
 
-    <section class="panel">
-      <div class="section-head">
-        <h2>Execution graph</h2>
-        <span id="flow-version" class="code"></span>
+        <details class="panel catalog-panel" open>
+          <summary class="section-head">
+            <h2><span class="section-index">02</span> Service catalog</h2>
+            <span id="catalog-count" class="code"></span>
+          </summary>
+          <ul id="catalog" class="catalog" aria-label="Registered mock services"></ul>
+          <p class="hint">These services use a fixed demo catalog. The flow chooses which ones to run.</p>
+        </details>
+      </aside>
+
+      <div class="execution">
+        <section class="panel run-panel" aria-labelledby="run-heading">
+          <div class="section-head">
+            <h2 id="run-heading"><span class="section-index">03</span> Run configuration</h2>
+            <span class="code">SYNTHETIC DOMAINS ONLY</span>
+          </div>
+          <form id="run-form" class="controls">
+            <label>Domain<input id="domain" value="demo.example" required maxlength="230" spellcheck="false"></label>
+            <label id="service-control">Override mock
+              <select id="service"></select>
+            </label>
+            <label id="scenario-control">Override response
+              <select id="scenario">
+                <option value="success">Returns normally</option>
+                <option value="no-result">No result · skip</option>
+                <option value="timeout">No reply · timeout</option>
+              </select>
+            </label>
+            <label id="score-control">Mock score<input id="score" type="number" min="0" max="1" step="0.01" value="0.95" required></label>
+            <button type="submit" id="submit" disabled>Run live <span aria-hidden="true">→</span></button>
+          </form>
+          <p id="input-hint" class="hint">Select a service to override. All other mocks return their default fixtures.</p>
+        </section>
+
+        <section class="panel graph-panel" aria-labelledby="graph-heading">
+          <div class="section-head">
+            <h2 id="graph-heading"><span class="section-index">04</span> Compiled graph</h2>
+            <span id="flow-version" class="code"></span>
+          </div>
+          <div class="run-status">
+            <p id="status" role="status">Connecting to the local demo…</p>
+            <span id="trace-count" class="code"></span>
+          </div>
+          <div class="graph-scroll" tabindex="0" role="region" aria-label="Scrollable compiled flow graph">
+            <div id="graph" class="graph" aria-label="Compiled dependency graph"></div>
+          </div>
+          <ul class="legend" aria-label="Graph key">
+            <li><span class="legend-dot active"></span> Dispatched</li>
+            <li><span class="legend-dot done"></span> Returned / passed</li>
+            <li><span class="legend-dot warn"></span> Skipped / timeout</li>
+            <li><span class="legend-dot halt"></span> Halted</li>
+          </ul>
+          <p class="hint">Edges come from compiled dependencies. Gate decisions come from engine state, not a simulated event.</p>
+          <details class="payload" id="artifact" hidden><summary>Inspect compiled artifact · JSON</summary><pre></pre></details>
+        </section>
+
+        <section class="panel timeline-panel" aria-labelledby="timeline-heading">
+          <div class="section-head"><h2 id="timeline-heading"><span class="section-index">05</span> Run timeline</h2><span class="code">ACTUAL KAFKA RECORDS</span></div>
+          <ol id="timeline" class="timeline" aria-label="Kafka events"></ol>
+          <p id="empty" class="hint">Run a scenario to see its messages here. Expand any message for its JSON.</p>
+          <details id="stored" class="payload" hidden><summary>Inspect Dragonfly fact document · JSON</summary><pre></pre></details>
+        </section>
       </div>
-      <p id="status" role="status">Connecting to the local demo…</p>
-      <ol id="graph" class="graph" aria-label="Compiled flow and transport boundaries"></ol>
-      <p class="hint">Scores above 0.9 halt the flow. A skipped or timed-out step writes no score.</p>
-    </section>
-
-    <section class="panel">
-      <div class="section-head"><h2>Run timeline</h2><span class="code">ACTUAL KAFKA RECORDS</span></div>
-      <ol id="timeline" class="timeline" aria-label="Kafka events"></ol>
-      <p id="empty" class="hint">Run a scenario to see its messages here. Expand any message for its JSON.</p>
-      <details id="stored" hidden><summary>Dragonfly fact document</summary><pre></pre></details>
-    </section>
+    </div>
   </main>
 </body>
 </html>

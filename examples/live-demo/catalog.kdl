@@ -1,5 +1,32 @@
+service demo_dns {
+    requires-facts dn
+    provides-facts (collection)addresses (number)ttl
+    scope dns
+    timeout 4000
+}
+
+service demo_registration {
+    requires-facts dn
+    provides-facts (number)age_days
+    scope registration
+    timeout 4000
+}
+
 service demo_lexical {
     requires-facts dn
     provides-facts (number)lex_score
+    timeout 4000
+}
+
+service demo_page {
+    requires-facts dn dns.addresses
+    provides-facts (string)title (bool)has_login_form
+    scope page
+    timeout 4000
+}
+
+service demo_context {
+    requires-facts page.has_login_form registration.age_days
+    provides-facts (number)context_score
     timeout 4000
 }
