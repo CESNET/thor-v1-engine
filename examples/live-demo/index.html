@@ -42,7 +42,7 @@
             <span id="catalog-count" class="code"></span>
           </summary>
           <ul id="catalog" class="catalog" aria-label="Registered mock services"></ul>
-          <p class="hint">These services use a fixed demo catalog. The flow chooses which ones to run.</p>
+          <p class="hint">The catalog declares required facts, outputs and argument types. Edit the flow to set argument values.</p>
         </details>
       </aside>
 
@@ -88,7 +88,7 @@
             <li><span class="legend-dot warn"></span> Skipped / timeout</li>
             <li><span class="legend-dot halt"></span> Halted</li>
           </ul>
-          <p class="hint">Edges come from compiled dependencies. Gate decisions come from engine state, not a simulated event.</p>
+          <p class="hint">Edges and argument values come from the compiled flow. Expand Kafka dispatches to see the arguments actually sent.</p>
           <details class="payload" id="artifact" hidden><summary>Inspect compiled artifact · JSON</summary><pre></pre></details>
         </section>
 

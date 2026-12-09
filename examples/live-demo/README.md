@@ -22,7 +22,8 @@ stack. Ctrl-C tears down only the demo project and its disposable state.
 
 ## A short walkthrough
 
-1. **Catalog:** see what the DNS, registration, page, lexical and contextual mocks produce.
+1. **Catalog:** inspect input facts, the services that produce them, output facts,
+   and the typed arguments each mock accepts.
 2. **Flow:** start from the built-in KFC source. Its first stage gathers synthetic
    DNS and registration facts and computes a lexical score. The gate can stop the run before
    the second stage, which gathers synthetic page facts and runs a contextual classifier.
@@ -44,6 +45,23 @@ Select a mock service to make that service report no result or stay silent
 until the engine times it out. Each run gets a fresh key such as
 `run-12345678.demo.example`; the engine intentionally ignores a second enlist
 of the same domain.
+
+## Try typed service arguments
+
+In the KFC editor, change the DNS or page invocation and compile again:
+
+```kdl
+run demo_dns ipv6=#true
+run demo_page page_title="Review fixture"
+```
+
+With a score of 0.25, the run reaches both collectors. Open the corresponding
+`service.dispatch` entries to see the values in `data.args`, and the final
+document to see `dns.addresses` switch to documentation IPv6 and `page.title`
+change. This is the real argument path: catalog declaration/default → KFC
+`run` override → compiled task → Kafka dispatch → collector. The compiler
+rejects undeclared arguments and incorrect types; for example, `ipv6="true"`
+is a string, not a KDL boolean. The fixtures do not make network requests.
 
 ## Scope
 

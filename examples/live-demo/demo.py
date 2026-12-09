@@ -34,6 +34,8 @@ from thor_engine.kafka_transport import (
 )
 from thor_engine.store import DragonflyFactStoreAdapter
 from thor_kfc import compile_flow
+from thor_kfc.catalog import read_catalog
+from thor_kfc.parser import parse
 
 HERE = Path(__file__).resolve().parent
 BROKER = "127.0.0.1:19092"
@@ -46,32 +48,27 @@ CATALOG = (
     {
         "name": "demo_dns",
         "kind": "collector",
-        "description": "Returns a documentation IP and a TTL.",
-        "produces": ["dns.addresses", "dns.ttl"],
+        "description": "Returns a documentation IP selected by ipv6, plus a fixture TTL.",
     },
     {
         "name": "demo_registration",
         "kind": "collector",
         "description": "Returns the fixture registration age.",
-        "produces": ["registration.age_days"],
     },
     {
         "name": DEFAULT_SERVICE,
         "kind": "classifier",
         "description": "Returns a configurable lexical score.",
-        "produces": ["lex_score"],
     },
     {
         "name": "demo_page",
         "kind": "collector",
-        "description": "Returns synthetic page features after DNS.",
-        "produces": ["page.title", "page.has_login_form"],
+        "description": "Returns synthetic page features after DNS, using the configured page_title.",
     },
     {
         "name": "demo_context",
         "kind": "classifier",
         "description": "Returns a score after page and registration facts.",
-        "produces": ["context_score"],
     },
 )
 FIXTURES: dict[str, dict[str, Any]] = {
@@ -109,8 +106,14 @@ def mock_result(dispatch: Envelope, scenario: str, score: float | None = None) -
     service = data["service"]
     success = scenario == "success"
     facts = dict(FIXTURES[service]) if success else {}
-    if success and score is not None and service in SCORE_FIELDS:
-        facts[SCORE_FIELDS[service]] = score
+    if success:
+        args = data["args"]
+        if service == "demo_dns" and args.get("ipv6") is True:
+            facts["addresses"] = ["2001:db8::10"]
+        elif service == "demo_page":
+            facts["title"] = args.get("page_title", facts["title"])
+        elif service in SCORE_FIELDS and score is not None:
+            facts[SCORE_FIELDS[service]] = score
     return Envelope(
         id=f"{dispatch.id}-mock",
         type="service.result",
@@ -199,8 +202,21 @@ class Demo:
         self.default_source = (HERE / "flow.kdl").read_text(encoding="utf-8")
         self.source = self.default_source
         self.artifact, self.flow = self.compile(self.source)
-        if self.flow.services != FIXTURES.keys():
+        tasks = {node.service: node for node in self.flow.nodes.values() if node.kind == "task"}
+        if tasks.keys() != FIXTURES.keys() or tasks.keys() != {entry["name"] for entry in CATALOG}:
             raise ValueError("The starter flow must provision every demo catalog service.")
+        declared = read_catalog(parse(self.catalog_source, "catalog.kdl"))
+        # The catalogue describes only service prerequisites; the compiled
+        # wait_for_facts also contains gate markers added by KFC for this flow.
+        self.catalog = tuple(
+            {
+                **entry,
+                "requires": list(declared[entry["name"]].requires),
+                "produces": list(tasks[entry["name"]].outputs),
+                "arguments": dict(tasks[entry["name"]].accepted_args or {}),
+            }
+            for entry in CATALOG
+        )
         self.deploy(self.artifact)
         self.use_mock = use_mock
         self.lock = threading.Lock()
@@ -263,7 +279,7 @@ class Demo:
             "mock": self.use_mock,
             "source": self.source,
             "defaultSource": self.default_source,
-            "catalog": CATALOG,
+            "catalog": self.catalog,
             "defaultService": self.default_service(),
         }
 

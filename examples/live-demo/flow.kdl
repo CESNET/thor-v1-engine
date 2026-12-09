@@ -1,5 +1,5 @@
 step "triage with cheap signals" {
-    run demo_dns
+    run demo_dns ipv6=#false
     run demo_registration
     run demo_lexical
 }
@@ -9,7 +9,7 @@ gate "high lexical score" case="stop-after-triage" {
 }
 
 step "enrich the remaining domains" {
-    run demo_page
+    run demo_page page_title="Synthetic example page"
     run demo_context
 }
 

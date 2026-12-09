@@ -2,6 +2,7 @@ service demo_dns {
     requires-facts dn
     provides-facts (collection)addresses (number)ttl
     scope dns
+    arg (bool)ipv6 #false
     timeout 4000
 }
 
@@ -22,6 +23,7 @@ service demo_page {
     requires-facts dn dns.addresses
     provides-facts (string)title (bool)has_login_form
     scope page
+    arg (string)page_title "Synthetic example page"
     timeout 4000
 }
 

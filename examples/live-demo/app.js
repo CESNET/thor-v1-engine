@@ -86,6 +86,30 @@ function markDraft() {
   syncControls();
 }
 
+function catalogField(term, values) {
+  const section = element("div", "", "catalog-field");
+  section.append(element("dt", term));
+  const content = element("dd", "");
+  content.append(...values);
+  section.append(content);
+  return section;
+}
+
+function knownFactOrigin(path, serviceName) {
+  if (path === "dn") return "run input";
+  const producers = config.catalog.filter(item => item.name !== serviceName &&
+    (item.produces || []).some(produced => related(path, produced)));
+  return producers.length === 1 ? producers[0].name : "";
+}
+
+function requiredFact(path, serviceName) {
+  const item = element("span", "", "catalog-item");
+  item.append(element("code", path));
+  const origin = knownFactOrigin(path, serviceName);
+  if (origin) item.append(element("span", `from ${origin}`, "fact-origin"));
+  return item;
+}
+
 function showCatalog() {
   const list = get("catalog");
   list.replaceChildren();
@@ -97,7 +121,18 @@ function showCatalog() {
     kind.dataset.kind = entry.kind;
     name.append(element("strong", entry.name), kind);
     row.append(name, element("p", entry.description));
-    if (entry.produces?.length) row.append(element("div", `→ ${entry.produces.join(" · ")}`, "catalog-facts"));
+    const fields = element("dl", "", "catalog-contract");
+    if (entry.requires?.length) {
+      fields.append(catalogField("Needs", entry.requires.map(path => requiredFact(path, entry.name))));
+    }
+    if (entry.produces?.length) {
+      fields.append(catalogField("Writes", entry.produces.map(path => element("code", path, "catalog-item"))));
+    }
+    const args = Object.entries(entry.arguments || {});
+    if (args.length) {
+      fields.append(catalogField("Args", args.map(([name, type]) => element("code", `${name}: ${type}`, "catalog-item arg-type"))));
+    }
+    if (fields.childElementCount) row.append(fields);
     list.append(row);
   }
 
@@ -238,7 +273,16 @@ function showGraph() {
         node.service.replace(/^demo_/, "").replaceAll("_", " ");
       card.append(badge, element("strong", title));
       if (node.kind === "gate") card.append(element("div", conditionLabel(node.condition), "condition"));
-      else if (node.timeout_ms) card.append(element("div", `${node.timeout_ms / 1000}s deadline`, "condition"));
+      else {
+        const args = Object.entries(node.args || {});
+        if (args.length) {
+          const values = element("div", "", "task-args");
+          values.setAttribute("aria-label", "Compiled arguments");
+          values.append(...args.map(([name, value]) => element("code", `${name} = ${JSON.stringify(value)}`)));
+          card.append(values);
+        }
+        if (node.timeout_ms) card.append(element("div", `${node.timeout_ms / 1000}s deadline`, "condition"));
+      }
       const waits = incoming.get(node.id).map(edge => edge.from).join(", ");
       card.title = waits ? `${node.id} · dependencies: ${waits}` : node.id;
       const report = element("div", "Waiting", "state");
