@@ -49,19 +49,41 @@ Plná šipka ukazuje směr předání. Čára bez šipky označuje výměnu zpr�
 
 Při výměně služby je třeba zachovat formát i význam údajů. Rozhodovací pravidla rozlišují například nulové skóre, nedostupnou odpověď služby a neprovedené měření. Specifikace orchestrátoru popisuje [vyhodnocování chybějících faktů](../SPEC.md#missing-facts) a [rozhraní služeb](../SPEC.md#service-boundary).
 
-## 4. Příklad posouzení jedné domény
+## 4. Příprava a kontrola toku
+
+Katalog je při psaní konfigurace přehledem dostupných služeb. U každé uvádí, které údaje služba potřebuje, co vrací a jaké argumenty přijímá. Autor se tak může při návrhu toku řídit rozhraním v katalogu, i když nezná implementaci jednotlivých služeb.
+
+Kompilátor používá stejné deklarace ke kontrole celé konfigurace. Zachytí například odkaz na neznámou službu, překlep v názvu argumentu nebo hodnotu nesprávného typu. Kontroluje i návaznost úloh: pokud autor zavolá klasifikátor, který potřebuje údaje z certifikátu, a žádná předcházející úloha je neumí dodat, kompilátor konfiguraci odmítne. Autor může doplnit odpovídající službu nebo změnit její umístění v toku a výsledek si znovu ověřit bez spuštění sběru.
+
+Stejnou kontrolu lze spustit samostatně při úpravě konfigurace nebo automaticky při kontrole změn v repozitáři. Po úspěšné kontrole vznikne verzovaný graf, ve kterém jsou závislosti mezi úlohami vyjádřeny přímo. Jestliže graf obsahuje úlohu pro získání certifikátu, může ji orchestrátor v příslušném okamžiku zadat. Zda konkrétní doména certifikát skutečně poskytne, se ukáže až při posouzení. Podrobnosti popisují [kontrola katalogu a toku](../SPEC.md#validation) a [kompilace](../SPEC.md#compilation).
+
+## 5. Zpracování domény
+
+### Zpracování více domén
+
+Orchestrátor průběžně zpracovává zprávy ze systému Kafka. Když doména potřebuje výsledek náročnější služby, například analýzu obsahu webu, orchestrátor odešle zadání a uloží stav rozpracovaného posouzení. Mezitím může přijímat nové domény a zpracovávat výsledky pro jiné běhy. Jakmile odpověď dorazí, podle uloženého stavu naváže na zpracování příslušné domény. Jedna doména tak může dojít k verdiktu, zatímco jiná ještě čeká na podklady.
+
+### Chybějící údaje a přeskočení kroků
+
+Při přípravě toku lze ověřit, že katalog zná službu, která požadovaný údaj poskytuje. Dostupnost údaje pro konkrétní doménu se ukáže až při běhu. Dokud může odpověď dorazit, závislý krok čeká. Jestliže služba údaj nedodá a podle grafu už nemůže vzniknout, orchestrátor přeskočí kroky, které jej povinně potřebují.
+
+Například služba nedokáže získat certifikát. Klasifikátor, který potřebuje údaje z certifikátu, se pak nespustí. Pokud na skóre tohoto klasifikátoru čeká další služba, přeskočí se také. Takto se přeskočení šíří po řetězci závislostí. Nezávislé kroky, například vyhodnocení dostupných údajů DNS, mohou pokračovat.
+
+Rozhodovací brána posuzuje dostupné podklady podle své podmínky. Běžné porovnání s chybějícím údajem vyjde jako nesplněné. Brána přesto může rozhodnout podle jiné části podmínky, pokud jí dostupné údaje stačí. Pokud žádná brána nerozhodne a pro danou doménu už nic neběží ani se nemůže spustit, posouzení skončí bez verdiktu. Podrobnosti uvádí [pravidla šíření přeskočení a ukončení toku](../SPEC.md#lifecycle-skip-propagation-and-exhaustion).
+
+### Příklad posouzení jedné domény
 
 Vstupní adaptér předá doménu `ukazka.example` a dostupný čas jejího pozorování. Nejprve lze použít klasifikátor, který pracuje jen s názvem domény. Pokud jeho hodnocení splní podmínku pro ukončení, V1 vydá verdikt a další měření neobjedná. Jinak může podle zvoleného toku doplnit například pozorování DNS a využít je při druhém hodnocení.
 
 Pokud dostupné podklady k rozhodnutí nestačí, V1 uzavře posouzení bez verdiktu. Pro odběratele zůstává škodlivost domény neurčená.
 
-## 5. Hranice V1 a V2
+## 6. Hranice V1 a V2
 
 Po dokončení posouzení má výstupní adaptér sestavit zprávu pro V2 z dohodnutých údajů. Předání je dokončeno až po potvrzení příjmu na straně V2.
 
 Čas pozorování přebírá adaptér ze zdroje, pokud je k dispozici. Čas dokončení uvádí jako samostatný údaj o posouzení. Pro rozhraní zbývá dohodnout rozsah předávaných údajů, identitu předání, způsob potvrzení příjmu a pravidla pro opakované doručení. Formát interních zpráv popisuje [kontrakt zpráv v systému Kafka](../SPEC.md#kafka-message-contracts).
 
-## 6. Změny rozhodování a adaptace modelů
+## 7. Změny rozhodování a adaptace modelů
 
 Návrh odděluje změnu toku od změny klasifikačního modelu. Úprava podmínky pro časné ukončení mění, kdy se sbírají další podklady, i když klasifikátor používá stejný model. Přeučením na nově označených pozorováních se může změnit hodnocení, které služba vrací v témž stupni toku. Pokud se mění i význam vraceného skóre, je třeba ověřit, že dosavadní pravidla toku toto skóre stále interpretují správně.
 
