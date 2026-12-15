@@ -61,6 +61,8 @@ Stejnou kontrolu lze spustit samostatně při úpravě konfigurace nebo automati
 
 ### Zpracování více domén
 
+Při zařazení domény orchestrátor přiřadí běhu [verzi toku](../SPEC.md#version-pinning), podle které jej zpracuje. Rozpracovaný běh si ji ponechá i po nasazení nové verze. [Korelační identifikátor](../SPEC.md#envelope) propojuje požadavek na zařazení domény, zadání službám, jejich výsledky a zprávu o dokončení téhož běhu.
+
 Orchestrátor průběžně zpracovává zprávy ze systému Kafka. Když doména potřebuje výsledek náročnější služby, například analýzu obsahu webu, orchestrátor odešle zadání a uloží stav rozpracovaného posouzení. Mezitím může přijímat nové domény a zpracovávat výsledky pro jiné běhy. Jakmile odpověď dorazí, podle uloženého stavu naváže na zpracování příslušné domény. Jedna doména tak může dojít k verdiktu, zatímco jiná ještě čeká na podklady.
 
 ### Chybějící údaje a přeskočení kroků
