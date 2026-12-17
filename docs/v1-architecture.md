@@ -1,6 +1,6 @@
 # THOR V1: technická architektura systému
 
-Pracovní návrh přílohy 1 k aktivitě A1.1 výroční zprávy THOR za rok 2026. Příloha rozvádí oddíl III.1 a popisuje spolupráci součástí V1 od přijetí domény po předání výsledku. Provozní sběr a tvorba datových sad jsou popsány samostatně ve výroční zprávě.
+Příloha 1 k aktivitě A1.1 výroční zprávy THOR za rok 2026. Příloha rozvádí oddíl III.1 a popisuje spolupráci součástí V1 od přijetí domény po předání výsledku. Provozní sběr a tvorba datových sad jsou popsány samostatně ve výroční zprávě.
 
 **Verze podkladů.** Pro návrh orchestrace je výchozím podkladem [specifikace orchestrátoru](../SPEC.md) v revizi `ccb8b1c`. Ta určuje syntaxi KFC, pravidla vykonávání toku a přesný formát interních zpráv a faktů. Trvalý odkaz na tuto revizi: <https://github.com/CESNET/thor-v1-engine/blob/ccb8b1c6b32e41e035d7e2269432fd4aceda0c64/SPEC.md>.
 
@@ -53,7 +53,7 @@ Při výměně služby je třeba zachovat formát i význam údajů. Rozhodovac�
 
 Katalog je při psaní konfigurace přehledem dostupných služeb. U každé uvádí, které údaje služba potřebuje, co vrací a jaké argumenty přijímá. Autor se tak může při návrhu toku řídit rozhraním v katalogu, i když nezná implementaci jednotlivých služeb.
 
-Kompilátor používá stejné deklarace ke kontrole celé konfigurace. Zachytí například odkaz na neznámou službu, překlep v názvu argumentu nebo hodnotu nesprávného typu. Kontroluje i návaznost úloh: pokud autor zavolá klasifikátor, který potřebuje údaje z certifikátu, a žádná předcházející úloha je neumí dodat, kompilátor konfiguraci odmítne. Autor může doplnit odpovídající službu nebo změnit její umístění v toku a výsledek si znovu ověřit bez spuštění sběru.
+Kompilátor používá stejné deklarace ke kontrole celé konfigurace. Zachytí například odkaz na neznámou službu, překlep v názvu argumentu nebo hodnotu nesprávného typu. Kontroluje i návaznost úloh: pokud autor zavolá klasifikátor, který potřebuje údaje z certifikátu, a v navrženém toku není žádná úloha, která je může dodat, kompilátor konfiguraci odmítne. Autor může doplnit odpovídající službu nebo změnit její umístění v toku a výsledek si znovu ověřit bez spuštění sběru.
 
 Stejnou kontrolu lze spustit samostatně při úpravě konfigurace nebo automaticky při kontrole změn v repozitáři. Po úspěšné kontrole vznikne verzovaný graf, ve kterém jsou závislosti mezi úlohami vyjádřeny přímo. Jestliže graf obsahuje úlohu pro získání certifikátu, může ji orchestrátor v příslušném okamžiku zadat. Zda konkrétní doména certifikát skutečně poskytne, se ukáže až při posouzení. Podrobnosti popisují [kontrola katalogu a toku](../SPEC.md#validation) a [kompilace](../SPEC.md#compilation).
 
